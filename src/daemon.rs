@@ -346,7 +346,9 @@ pub async fn spawn_tombstone_task(
         tombstone_loop(
             &tomb,
             &ops,
-            &handle,
+            &gossip,
+            topic,
+            handle,
             &access,
             &shares,
             &data_dir,
@@ -732,7 +734,9 @@ async fn sync_loop(
         return tombstone_loop(
             &tomb,
             &ops,
-            &handle,
+            &gossip,
+            topic,
+            handle,
             &access,
             &shares,
             &data_dir,
@@ -982,7 +986,9 @@ async fn sync_loop(
                         return tombstone_loop(
                             &tomb,
                             &ops,
-                            &topic_handle,
+                            &gossip,
+                            topic,
+                            topic_handle,
                             &access,
                             &shares,
                             &data_dir,
@@ -1387,7 +1393,9 @@ pub fn drop_share_state(data_dir: &Path, config: &ShareConfig) -> Result<()> {
 async fn tombstone_loop(
     tomb: &Tombstone,
     ops: &AuthState,
-    topic_handle: &GossipHandle,
+    gossip: &Gossip,
+    topic: Topic,
+    mut topic_handle: GossipHandle,
     access: &Access,
     shares: &SharesMap,
     data_dir: &Path,
@@ -1403,10 +1411,31 @@ async fn tombstone_loop(
     let mut tick = tokio::time::interval(ANNOUNCE_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut listening = true;
+    // p2panda-net closes a topic nobody reads, so we read it and drop
+    // everything: a tombstone applies nothing.
+    let mut sub = topic_handle.subscribe();
+    let mut sub_open = true;
     let confirmed_by = loop {
         tokio::select! {
             // The first tick completes at once.
-            _ = tick.tick() => publish_auth_ops(topic_handle, ops, id).await,
+            _ = tick.tick() => {
+                if !send_tombstone(&topic_handle, ops, id).await {
+                    match gossip.stream(topic).await {
+                        Ok(h) => {
+                            topic_handle = h;
+                            sub = topic_handle.subscribe();
+                            sub_open = true;
+                            tracing::info!(share_id = %id, "joined the share's topic again");
+                        }
+                        Err(e) => tracing::warn!(error = %e, share_id = %id, "could not join the share's topic again"),
+                    }
+                }
+            }
+            item = sub.next(), if sub_open => {
+                if item.is_none() {
+                    sub_open = false;
+                }
+            }
             notice = notices.recv(), if listening => match notice {
                 Ok((node, share)) if share == id && members.contains(&node) => break node,
                 Ok(_) | Err(RecvError::Lagged(_)) => {}
@@ -1426,6 +1455,25 @@ async fn tombstone_loop(
     tracing::info!(share_id = %id, member = %confirmed_by.to_hex(), root = %tomb.share.root_path.display(),
         "the leave reached a member: left the share and removed its tombstone; its files stay");
     Ok(())
+}
+
+/// Send a tombstone's ops once. `false` if the topic is gone (the caller
+/// joins it again).
+async fn send_tombstone(handle: &GossipHandle, ops: &AuthState, share_id: &str) -> bool {
+    let messages = match wire::auth_ops_messages(ops) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(error = %e, share_id, "encoding the tombstone's ops failed");
+            return true;
+        }
+    };
+    for bytes in messages {
+        if let Err(e) = handle.publish(bytes).await {
+            tracing::debug!(error = %e, share_id, "the share's topic is closed");
+            return false;
+        }
+    }
+    true
 }
 
 /// Answer a command for a share being left: only Shutdown is honoured
