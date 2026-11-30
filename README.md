@@ -44,7 +44,7 @@ writing:
 | 5c. `p2panda-auth` group CRDT integration | ✅ Done |
 | 5d. Auto key rotation on revocation | ✅ Done; new versions under pre-revocation keys are refused and the current version is re-encrypted |
 | 5e. 4-peer revocation e2e test | ✅ Done |
-| Members leave on their own (`share-leave`, an Owner rotates the key) | ⚠️ Spike (`spike/self-leave`): `tests/e2e-leave.sh` |
+| Members leave on their own (`share-leave`, an Owner rotates the key) | ⚠️ In review (PR #18): `tests/e2e-leave.sh` |
 | Write permission enforced on sync announces (readers, revoked members) | ✅ Done (signed announces) |
 | 7. D-Bus IPC surface | ⚠️ Partial: CLI talks to the daemon over `org.peerdup.Daemon1`; no signals yet |
 | 6a. Transport: iroh-blobs over iroh | ✅ Done (spike checks open) |
@@ -170,8 +170,9 @@ Any member can leave a share on its own; the only Owner can't:
 rust-peerdup share-leave <share-id>
 ```
 
-The daemon tells the other members, then removes the share from this
-machine (the files in the share folder stay). An Owner's daemon sends the
+The share is removed from this machine at once (the files in the share
+folder stay); a small tombstone stays until a member confirms the leave,
+and `share-list` shows the share as `leaving` meanwhile. An Owner's daemon sends the
 remaining members a new key, so the leaver can't read what is added
 later. Leaving is not a revocation: the leaver keeps what it had.
 `share-remove` only drops a share locally, without telling anyone.

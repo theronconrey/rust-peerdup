@@ -146,7 +146,7 @@ as a `WeakConnectionHandle` (iroh's hook docs: never keep a strong
 `Connection` from a hook; it keeps the connection alive and disables
 close-on-drop). When a node leaves the union, `Access::apply` blocks it
 and then closes every recorded connection to it with application code
-403, reason `membership revoked`, and logs `no longer a member of any
+403, reason `not a member of share <id>` (below), and logs `no longer a member of any
 share: blocked, live connections closed node=<hex> closed=<n>`. The
 hook records a connection *before* it asks the block list, under the
 same lock the close takes, so a connection that races a block is either
@@ -166,8 +166,21 @@ None of our protocols accepts 0-RTT (`on_accepting` is the default, a
 full handshake), which matters: an incoming 0-RTT connection could carry
 data before `after_handshake` runs. Keep it that way.
 
+**Saying why.** A cut or refused connection carries code 403 and the
+reason `not a member of share <id>[,<id>...]`, naming the shares this
+node removed the other from (`access::removed_reason`; a share stopped
+or dropped here closes with `share closed here` instead). A node dropped
+from share X but still a member of Y has its connections closed once
+too, with X's reason, and may reconnect at once; so does the first
+connection in a run from a node removed from some share (`told`, in
+memory). Each node knows which shares it was removed from
+(`AuthState::departed`, passed to `set_members`). This is how a leaver
+learns its leave arrived ("Members leave on their own"). The reason goes
+only to the removed node, about itself.
+
 The cut is per daemon, not per share. A node revoked from share X that
-is still a member of share Y on the same daemon keeps its connection,
+is still a member of share Y on the same daemon is closed once, then
+keeps (or re-opens) its connection,
 and because iroh-gossip has no per-topic authorisation, it can stay in
 X's gossip topic over it: it keeps hearing X's announces (manifest
 hashes, version hashes, clocks), auth ops and rotation chunks (sealed to
@@ -1294,7 +1307,19 @@ Upstream details this relies on (checked in the 0.8.2 source,
 
 Existing `auth.log` files that hold a self-removal of the only Owner (an
 Owner could `share-revoke` itself before) no longer replay; `share-revoke`
-of yourself now points to `share-leave`.
+of yourself now points to `share-leave`. Accepted (Theron, 2026-11-30),
+with the next section.
+
+### A share whose `auth.log` no longer replays
+Only that share stops. `daemon::load_share_auth` turns the replay error
+into one line naming the share, the reason and the fix; `serve` logs it
+once at start (`ERROR ... share <id> (<name>) can't start: its auth.log
+doesn't replay: ...; remove it with share-remove <id> and join again from
+a fresh ticket`) and starts every other share as usual. `share-list`
+(D-Bus and direct) shows the share with role `broken`. What a user can
+do: `share-remove <id>` (the files stay), then join again from a fresh
+ticket from an Owner. `a_log_that_no_longer_replays_breaks_only_its_share`
+and `tests/e2e-leave.sh` (a damaged log on B) cover it.
 
 ## Members leave on their own
 
@@ -1307,18 +1332,64 @@ of yourself now points to `share-leave`.
    marker makes the next daemon start finish the leave. A second
    `share-leave` doesn't sign a second op (`has_left`): two leaves on
    different heads would cancel each other upstream (above).
-2. **Telling the others.** `finish_leave` stops syncing (no fetch, no
-   publish, no reconcile), sends the auth log for `LEAVE_GRACE_TICKS` (6)
-   announce ticks, about 50 s with the first at once, then does what
-   `share-remove` does: drops the share's access entry and state
-   directory and the `.peerdup` shadow, and takes itself out of
-   `runtime.shares`. The plaintext files stay. Once one member has the op,
-   every member re-sends the whole log each tick, and members that apply
-   it cut the leaver's connections (`access.rs`), so the leaver only has
-   to reach one peer. A shutdown during the grace keeps the marker and the
-   next start resumes. If no member is online during the grace, the leave
-   never leaves the machine: the others still list the node until an
-   Owner revokes it.
+2. **The tombstone.** `leave_share` then writes a tombstone
+   (`src/tombstone.rs`, `<data_dir>/leaving/<id>/`) and deletes the rest
+   of the share's state as `share-remove` does: `share.json`, keys,
+   `auth.log`, version state, blob cache, the `.peerdup` shadow; the blob
+   gate stops serving the share (`Access::drop_blobs`). The plaintext
+   files stay. The tombstone keeps only what the hand-over needs:
+   - the share's config, for its id, name, folder and topic (the secret
+     its gossip topic derives from), 0600;
+   - the members when we left (us excluded): the nodes whose
+     confirmation counts, and the ones this node's gate lets in;
+   - the inviter's address from the ticket, the one peer address on disk
+     today (the rest come from discovery and mDNS);
+   - `auth.log` with our `Remove` and its causal past
+     (`AuthState::causal_past`), so a member that missed some of those
+     ops can still apply it.
+   Direct mode (`--data-dir`) does all of this under the daemon lock; the
+   daemon picks the tombstone up at its next start. If a leave stops
+   between saving the `Remove` and writing the tombstone, the share task
+   finishes it at start (`has_left`); if it stops after, start-up drops
+   the leftover share directory. A second `share-leave` doesn't sign a
+   second op (`has_left`): two leaves on different heads would cancel
+   each other upstream (above).
+
+   While the tombstone exists, a task (`tombstone_loop`) joins the topic
+   and sends the tombstone's ops every announce tick, and nothing else:
+   it never subscribes to the topic, so it applies no op, installs no key,
+   fetches and publishes nothing, and it refuses every command for the
+   share but Shutdown. No timer and no give-up: it survives restarts.
+   `share-list` shows the share as `leaving (waiting to reach a member)`;
+   `share-remove` drops the tombstone and warns that the others still
+   list this node.
+
+   **Delivery.** The leave counts as delivered when a node that was a
+   member when we left closes or refuses our connection with code 403 and
+   a reason naming this share (`access::removal_notices`, from the close
+   frame that `WeakConnectionHandle::closed` reports; iroh 1.5 / noq:
+   `Closed { reason: ConnectionError::ApplicationClosed(ApplicationClose
+   { error_code, reason }) }`). The connection is authenticated (the node
+   id is the member's identity key, checked in the TLS handshake), and a
+   member sends that reason only once its own log no longer lists us in
+   the share: when it applies our `Remove`, its gate cuts us (or, if we
+   share another share with it, closes us once), and later connections
+   from us are refused or closed once with the same reason. Then the task
+   deletes the tombstone, drops the share's gate entry and leaves the
+   topic. Why this signal: it exists today, it reaches the leaver even
+   though the member stops talking to it (a gossip acknowledgement would
+   race the member's own cut, and a member that applied the leave never
+   gossips to the leaver again), and it needs no wire change. Limits:
+   - A member could lie (or drop our op and still say so); so could it
+     for any op. One honest member is enough: it re-sends its whole log
+     every tick.
+   - The once-per-run close for a node still in another share is kept in
+     memory. If the leaver's daemon misses it (it was restarting at that
+     moment), the member doesn't repeat it until the member restarts; a
+     member in no other share with us refuses every reconnection with
+     the reason, so there it repeats at once.
+   - A member that never heard of our `Add` can't confirm anything: it
+     never listed us, so it sends no such reason.
 3. **The rotation.** Every leave raises `required_epoch`, so until a key
    covers it nobody may publish (`epochs::may_encrypt`; logged once per
    change at info, "local change waits for the share's next key"). An
@@ -1371,15 +1442,15 @@ own revocation first, sees a leave as the newest removal and mints after
 the grace. If that Owner is offline, the share waits for it or for a
 manual `share-rotate-key` (fails closed). A rotation that named the
 removals it covers would make this exact; it needs a wire change
-(`SignedRotation` v3).
+(`SignedRotation` v3). **Follow-up, deferred** (Theron, 2026-11-30).
 
 **Two Owners leaving at once.** Each sees the other as an Owner at its
 dependencies, so both ops are valid and the merged share has no Owner
 (`two_owners_leaving_at_once_leave_no_owner`). Resolving that
 deterministically would mean dropping an already-applied op (and
 everything that depends on it) when the other arrives, so it is left as
-a known gap: such a share keeps its content but can never rotate or
-publish again; re-create it. The guard does stop the common case, the
+a known gap, accepted (Theron, 2026-11-30): such a share keeps its
+content but can never rotate or publish again; re-create it. The guard does stop the common case, the
 last Owner leaving.
 
 **Leaving is not revocation.** The leaver keeps everything it had,
@@ -1389,7 +1460,11 @@ rotation only protects what is encrypted after it. A concurrent manual
 the new epoch (no fork follows, since no second key is minted for it).
 Revoke a member you no longer trust (SECURITY.md).
 
-`tests/e2e-leave.sh` covers it end to end: a Reader leaves in direct mode,
-the Owner rotates, a Writer's edit reaches the Owner under the new epoch,
-the leaver's data dir loses the share and keeps its files, and the only
-Owner's leave is refused.
+`tests/e2e-leave.sh` covers it end to end: a Reader leaves in direct mode
+while the others run (the Owner rotates, the gate's close confirms it, the
+tombstone goes); another leaves while every other member is offline (the
+tombstone waits, across a restart, until the Owner comes back, applies
+it, rotates and confirms it); a Writer's edits reach the Owner under each
+new epoch; the leavers keep their files and get nothing new; the only
+Owner's leave is refused; a share with a damaged `auth.log` is listed as
+broken while the daemon serves the other.

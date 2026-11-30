@@ -9,6 +9,7 @@ use crate::rotation::{self, SignedRotation, VerifyOutcome};
 use crate::share::{self, ShareConfig, ShareRole};
 use crate::share_state::{self, PersistedState};
 use crate::ticket::{self, Ticket, TICKET_VERSION};
+use crate::tombstone::{self, Tombstone};
 use crate::transfer::{self, BlobCache, FileHash, Transfer, PEERDUP_DIR_NAME};
 use crate::wire::{self, ShareMsg};
 use anyhow::{anyhow, Context, Result};
@@ -46,18 +47,6 @@ const REFUSED_MEMO_CAP: usize = 256;
 /// How often a share announces its version, auth log and pending rotations.
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Announce ticks a leaving node keeps sending its auth log, with its own
-/// `Remove`, before it drops the share: six, about 50 s (the first goes
-/// out at once). Once any member has the op, every member re-sends the
-/// whole log each tick, so the leaver only has to reach one of them; six
-/// tries ride out lost gossip messages and a peer that is just
-/// reconnecting, and the Owners' rotation does not wait for it. A member
-/// that applies the op cuts the leaver's connections (`access.rs`), so
-/// staying longer gains little. If no member is online meanwhile, the
-/// leave stays local: the others still list this node until an Owner
-/// revokes it.
-const LEAVE_GRACE_TICKS: u32 = 6;
-
 /// How long an Owner other than the share's designated rotator (its
 /// lowest-id Owner) waits before it mints the key a leave needs itself:
 /// six announce ticks. The designated rotator mints at once and re-sends
@@ -91,8 +80,8 @@ pub enum ShareCommand {
     Members {
         reply: oneshot::Sender<Result<Vec<(MemberId, AuthRole)>>>,
     },
-    /// Leave the share: author our own `Remove`, tell the other members
-    /// for `LEAVE_GRACE_TICKS`, then remove the share's state here.
+    /// Leave the share: author our own `Remove`, replace the share's state
+    /// with a tombstone, and send the `Remove` until a member confirms it.
     Leave {
         reply: oneshot::Sender<Result<()>>,
     },
@@ -292,6 +281,105 @@ async fn seed_address_book(
     }
 }
 
+/// A share's auth state, or why the share can't run: its `auth.log` no
+/// longer replays (an older version wrote an op this one refuses, such as
+/// the only Owner's self-removal, or the file is damaged), or it is empty.
+/// Only that share is affected; the error names it and says what to do.
+pub fn load_share_auth(data_dir: &Path, config: &ShareConfig) -> Result<AuthState> {
+    let fix = format!(
+        "remove it with `share-remove {}` and join again from a fresh ticket",
+        config.id
+    );
+    let state = auth::load(data_dir, &config.id).map_err(|e| {
+        anyhow!(
+            "share {} ({}) can't start: its auth.log doesn't replay: {e:#}; {fix}",
+            config.id,
+            config.name
+        )
+    })?;
+    if state.is_empty() {
+        // Without its Create op nobody is a member, and the first op that
+        // arrived over gossip would define the group. A share gets its log
+        // from share-add or from a ticket; anything else is damage.
+        return Err(anyhow!(
+            "share {} ({}) can't start: it has no auth log ({}); {fix}",
+            config.id,
+            config.name,
+            auth::auth_log_path(data_dir, &config.id).display()
+        ));
+    }
+    Ok(state)
+}
+
+/// Why `config`'s share can't run, for `share-list`; `None` if it can.
+pub fn share_problem(data_dir: &Path, config: &ShareConfig) -> Option<String> {
+    load_share_auth(data_dir, config)
+        .err()
+        .map(|e| format!("{e:#}"))
+}
+
+/// Spawn a task for a share this node is leaving: it sends the tombstone's
+/// ops until a member confirms (`tombstone_loop`). Registered in
+/// `runtime.shares` like a share, so `share-remove` can stop it.
+pub async fn spawn_tombstone_task(
+    rt: &DaemonRuntime,
+    tasks_guard: &mut JoinSet<Result<()>>,
+    tomb: Tombstone,
+    ops: AuthState,
+) -> Result<mpsc::Sender<ShareCommand>> {
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<ShareCommand>(32);
+    let gossip = rt.gossip.clone();
+    let address_book = rt.address_book.clone();
+    let access = rt.access.clone();
+    let shares = rt.shares.clone();
+    let data_dir = rt.data_dir.clone();
+    let id = tomb.share.id.clone();
+    tasks_guard.spawn(async move {
+        // Subscribed before anything connects, so no confirmation is missed.
+        let notices = access.removal_notices();
+        access
+            .set_members(&tomb.share.id, tomb.member_ids(), &[])
+            .await;
+        let topic = Topic::from(tomb.share.topic.gossip_topic());
+        seed_tombstone_addresses(&address_book, &tomb, topic).await;
+        let handle = gossip.stream(topic).await?;
+        tombstone_loop(
+            &tomb,
+            &ops,
+            &handle,
+            &access,
+            &shares,
+            &data_dir,
+            &mut cmd_rx,
+            notices,
+        )
+        .await
+        .with_context(|| format!("leaving share {id}"))
+    });
+    Ok(cmd_tx)
+}
+
+/// The tombstone's peers: the inviter's address and every member's
+/// interest in the topic.
+async fn seed_tombstone_addresses(address_book: &AddressBook, tomb: &Tombstone, topic: Topic) {
+    if let Some(addr) = tomb.bootstrap.clone() {
+        if let Err(e) = address_book
+            .insert_node_info(NodeInfo::from(addr).bootstrap())
+            .await
+        {
+            tracing::warn!(error = ?e, share_id = %tomb.share.id, "could not add the bootstrap peer");
+        }
+    }
+    for member in tomb.member_ids() {
+        let Ok(node_id) = p2panda_core::VerifyingKey::from_bytes(&member.0) else {
+            continue;
+        };
+        if let Err(e) = address_book.add_topic(node_id, topic).await {
+            tracing::warn!(error = ?e, share_id = %tomb.share.id, "could not register a member's topic");
+        }
+    }
+}
+
 /// Spawn a share task for `config` and return the `mpsc::Sender<ShareCommand>`
 /// the IPC layer uses to drive it. The caller already holds the runtime's
 /// `tasks` lock (passed in to make the "check the shares map and spawn"
@@ -306,20 +394,7 @@ pub async fn spawn_share_task(
         Ok(k) => Arc::new(RwLock::new(k)),
         Err(e) => return Err(e.context("loading share keyring")),
     };
-    let auth_state = match auth::load(&rt.data_dir, &config.id) {
-        Ok(s) => s,
-        Err(e) => return Err(e.context("loading auth log")),
-    };
-    if auth_state.is_empty() {
-        // Without its Create op nobody is a member, and the first op that
-        // arrived over gossip would define the group. A share gets its log
-        // from share-add or from a ticket; anything else is damage.
-        return Err(anyhow!(
-            "share {} has no auth log ({}); remove it and join again from a fresh ticket",
-            config.id,
-            auth::auth_log_path(&rt.data_dir, &config.id).display()
-        ));
-    }
+    let auth_state = load_share_auth(&rt.data_dir, &config)?;
     let pending_rotations = match rotation::load_pending(&rt.data_dir, &config.id) {
         Ok(p) => p,
         Err(e) => {
@@ -373,8 +448,8 @@ pub async fn serve(
     let peer_id_hex = identity.verifying_key().to_hex();
     tracing::info!(peer_id = %peer_id_hex, share_count = configs.len(), "daemon starting");
 
+    let no_shares_at_start = configs.is_empty() && tombstone::load_all(&data_dir).is_empty();
     let rt = Arc::new(start_runtime(data_dir, identity, relays).await?);
-    let no_shares_at_start = configs.is_empty();
     if no_shares_at_start {
         tracing::warn!("no shares configured; daemon will idle. Add some with `peerdup share-add` (or via D-Bus).");
     }
@@ -382,16 +457,36 @@ pub async fn serve(
     {
         let mut shares = rt.shares.lock().await;
         let mut tasks = rt.tasks.lock().await;
-        for config in configs {
-            let share_id = config.id.clone();
-            match spawn_share_task(&rt, &mut tasks, config).await {
+        // Shares being left first: a tombstone wins over a share directory
+        // left behind by a leave that stopped half-way.
+        let tombstones = tombstone::load_all(&rt.data_dir);
+        for (tomb, ops) in tombstones {
+            let share_id = tomb.share.id.clone();
+            if let Some(cfg) = configs.iter().find(|c| c.id == share_id) {
+                if let Err(e) = drop_share_state(&rt.data_dir, cfg) {
+                    tracing::warn!(error = ?e, share_id = %share_id, "could not finish removing a share being left");
+                }
+            }
+            match spawn_tombstone_task(&rt, &mut tasks, tomb, ops).await {
                 Ok(tx) => {
                     shares.insert(share_id, tx);
                 }
                 Err(e) => {
-                    tracing::error!(error = ?e, share_id = %share_id,
-                        "could not spawn share task; skipping");
+                    tracing::error!(share_id = %share_id, "could not resume leaving the share: {e:#}")
                 }
+            }
+        }
+        for config in configs {
+            let share_id = config.id.clone();
+            if shares.contains_key(&share_id) {
+                continue;
+            }
+            match spawn_share_task(&rt, &mut tasks, config).await {
+                Ok(tx) => {
+                    shares.insert(share_id, tx);
+                }
+                // One clear line per share; the others start as usual.
+                Err(e) => tracing::error!(share_id = %share_id, "{e:#}"),
             }
         }
     }
@@ -623,6 +718,30 @@ async fn sync_loop(
     let group_id = auth::group_id_for(&config.id);
     let mut rotation_buffer: Vec<SignedRotation> = Vec::new();
 
+    // We left, but the tombstone wasn't written (a leave stopped half-way):
+    // finish it.
+    let me_now = MemberId(*identity.verifying_key().as_bytes());
+    if auth_state.has_left(group_id, me_now) {
+        let notices = access.removal_notices();
+        leave_share(&data_dir, &config, &identity, &mut auth_state)?;
+        access.drop_blobs(&config.id);
+        let (tomb, ops) = tombstone::load(&data_dir, &config.id)?;
+        access.set_members(&config.id, tomb.member_ids(), &[]).await;
+        seed_tombstone_addresses(&address_book, &tomb, topic).await;
+        let handle = gossip.stream(topic).await?;
+        return tombstone_loop(
+            &tomb,
+            &ops,
+            &handle,
+            &access,
+            &shares,
+            &data_dir,
+            &mut cmd_rx,
+            notices,
+        )
+        .await;
+    }
+
     seed_address_book(
         &address_book,
         &data_dir,
@@ -634,32 +753,14 @@ async fn sync_loop(
     )
     .await;
     access
-        .set_members(&config.id, member_ids(&auth_state, group_id))
+        .set_members(
+            &config.id,
+            member_ids(&auth_state, group_id),
+            &auth_state.departed(group_id),
+        )
         .await;
     let topic_handle = gossip.stream(topic).await?;
     let me = MemberId(*identity.verifying_key().as_bytes());
-    // `share-leave` in direct mode, or a daemon stopped while leaving.
-    if share::is_leaving(&data_dir, &config.id) {
-        match record_leave(&data_dir, &config.id, &identity, &mut auth_state) {
-            Ok(()) => {
-                return finish_leave(
-                    &config,
-                    &data_dir,
-                    &access,
-                    &shares,
-                    &topic_handle,
-                    &auth_state,
-                    &mut cmd_rx,
-                )
-                .await;
-            }
-            Err(e) => {
-                tracing::error!(error = ?e, share_id = %config.id,
-                    "could not leave the share; it keeps running here");
-                let _ = std::fs::remove_file(share::leaving_path(&data_dir, &config.id));
-            }
-        }
-    }
     let mut sub = topic_handle.subscribe();
     tracing::info!(share_id = %config.id, root = %root.display(), "sync started");
 
@@ -857,6 +958,7 @@ async fn sync_loop(
             Some(cmd) = cmd_rx.recv() => {
                 let next = handle_share_command(
                     cmd,
+                    &access,
                     &config,
                     &data_dir,
                     &identity,
@@ -871,23 +973,27 @@ async fn sync_loop(
                         access.remove_share(&config.id).await;
                         return Ok(());
                     }
-                    AfterCommand::Leave => {
-                        // Nothing is fetched or published from here on.
+                    AfterCommand::Leave(notices) => {
+                        // Nothing is fetched, published or applied from here
+                        // on; the share's state is gone, the tombstone stays.
                         drop(fetch.take());
-                        return finish_leave(
-                            &config,
-                            &data_dir,
+                        access.drop_blobs(&config.id);
+                        let (tomb, ops) = tombstone::load(&data_dir, &config.id)?;
+                        return tombstone_loop(
+                            &tomb,
+                            &ops,
+                            &topic_handle,
                             &access,
                             &shares,
-                            &topic_handle,
-                            &auth_state,
+                            &data_dir,
                             &mut cmd_rx,
+                            notices,
                         )
                         .await;
                     }
                 }
                 // An invite or a revocation may have changed who's in.
-                access.set_members(&config.id, member_ids(&auth_state, group_id)).await;
+                access.set_members(&config.id, member_ids(&auth_state, group_id), &auth_state.departed(group_id)).await;
             }
             item = sub.next() => {
                 let Some(item) = item else { break Ok(()) };
@@ -904,7 +1010,7 @@ async fn sync_loop(
                     ShareMsg::AuthOps { ops } => {
                         match apply_auth_ops(&mut auth_state, ops, &data_dir, &config.id) {
                             Ok(0) => {}
-                            Ok(_) => access.set_members(&config.id, member_ids(&auth_state, group_id)).await,
+                            Ok(_) => access.set_members(&config.id, member_ids(&auth_state, group_id), &auth_state.departed(group_id)).await,
                             Err(e) => tracing::warn!(error = ?e, share_id = %config.id, "auth apply failed"),
                         }
                         continue;
@@ -1133,14 +1239,17 @@ enum AfterCommand {
     Continue,
     /// Shutdown: stop the share task.
     Exit,
-    /// Leave: our `Remove` is saved; tell the others, then drop the share.
-    Leave,
+    /// Left: the tombstone replaced the share's state; send it until a
+    /// member confirms. Carries the confirmation subscription, taken
+    /// before anything was sent.
+    Leave(tokio::sync::broadcast::Receiver<(MemberId, String)>),
 }
 
 /// Dispatch a `ShareCommand` against the share-loop's owned state.
 #[allow(clippy::too_many_arguments)]
 async fn handle_share_command(
     cmd: ShareCommand,
+    access: &Access,
     config: &ShareConfig,
     data_dir: &Path,
     identity: &SigningKey,
@@ -1208,11 +1317,12 @@ async fn handle_share_command(
             AfterCommand::Continue
         }
         ShareCommand::Leave { reply } => {
-            let result = record_leave(data_dir, &config.id, identity, auth_state);
+            let notices = access.removal_notices();
+            let result = leave_share(data_dir, config, identity, auth_state).map(|_| ());
             let ok = result.is_ok();
             let _ = reply.send(result);
             if ok {
-                AfterCommand::Leave
+                AfterCommand::Leave(notices)
             } else {
                 AfterCommand::Continue
             }
@@ -1224,79 +1334,106 @@ async fn handle_share_command(
     }
 }
 
-/// Author and save this node's own `Remove` (unless it already left),
-/// then write the `leaving` marker, so a daemon stopped before it has
-/// told the others finishes the leave on its next start. Shared by the
-/// daemon and direct mode. Refused for a non-member and for the only
-/// Owner (`AuthState::leave`).
-pub fn record_leave(
+/// Leave `config`'s share: author and save this node's own `Remove`
+/// (unless it already left), write the tombstone, then delete the rest of
+/// the share's state here (`drop_share_state`). Shared by the daemon and
+/// direct mode. Refused for a non-member and for the only Owner
+/// (`AuthState::leave`), before anything is written.
+pub fn leave_share(
     data_dir: &Path,
-    share_id: &str,
+    config: &ShareConfig,
     identity: &SigningKey,
     auth_state: &mut AuthState,
-) -> Result<()> {
-    let group_id = auth::group_id_for(share_id);
+) -> Result<Tombstone> {
+    let group_id = auth::group_id_for(&config.id);
     let me = MemberId(*identity.verifying_key().as_bytes());
     if !auth_state.has_left(group_id, me) {
         auth_state.leave(identity, group_id)?;
-        auth::save(data_dir, share_id, auth_state)?;
+        auth::save(data_dir, &config.id, auth_state)?;
     }
-    share::mark_leaving(data_dir, share_id)
+    let tomb = tombstone::create(data_dir, config, auth_state, me)?;
+    drop_share_state(data_dir, config)?;
+    Ok(tomb)
 }
 
-/// Send the auth log (with our `Remove`) for `LEAVE_GRACE_TICKS` announce
-/// ticks, then remove the share's state here as `share-remove` does: the
-/// plaintext files in the share root stay. Nothing is fetched or
-/// published meanwhile. A Shutdown (daemon stopping, or `share-remove`)
-/// ends it early; the marker stays, so the next start finishes the leave
-/// unless the share was removed.
-async fn finish_leave(
-    config: &ShareConfig,
-    data_dir: &Path,
-    access: &Access,
-    shares: &SharesMap,
-    topic_handle: &GossipHandle,
-    auth_state: &AuthState,
-    cmd_rx: &mut mpsc::Receiver<ShareCommand>,
-) -> Result<()> {
-    tracing::info!(share_id = %config.id, ticks = LEAVE_GRACE_TICKS,
-        "left the share; telling the other members before removing it here");
-    let mut tick = tokio::time::interval(ANNOUNCE_INTERVAL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut sent = 0u32;
-    while sent < LEAVE_GRACE_TICKS {
-        tokio::select! {
-            // The first tick completes at once.
-            _ = tick.tick() => {
-                publish_auth_ops(topic_handle, auth_state, &config.id).await;
-                sent += 1;
-            }
-            Some(cmd) = cmd_rx.recv() => {
-                if reply_while_leaving(cmd, auth_state, &config.id) {
-                    access.remove_share(&config.id).await;
-                    return Ok(());
-                }
-            }
-        }
+/// Delete a share's state here, as `share-remove` does: its directory
+/// (config, keys, auth log, blob cache, version state) and the `.peerdup`
+/// shadow in its folder. The files in the folder stay.
+pub fn drop_share_state(data_dir: &Path, config: &ShareConfig) -> Result<()> {
+    if crate::data_dir::shares_dir(data_dir)
+        .join(&config.id)
+        .exists()
+    {
+        share::remove(data_dir, &config.id)?;
     }
-    access.remove_share(&config.id).await;
-    shares.lock().await.remove(&config.id);
-    share::remove(data_dir, &config.id)?;
     let shadow = config.root_path.join(PEERDUP_DIR_NAME);
     if shadow.exists() {
         if let Err(e) = std::fs::remove_dir_all(&shadow) {
             tracing::warn!(error = %e, path = %shadow.display(), "could not remove the shadow dir");
         }
     }
-    tracing::info!(share_id = %config.id, root = %config.root_path.display(),
-        "left the share and removed it from this machine; its files stay");
     Ok(())
 }
 
-/// Answer a command that arrives while leaving. Returns `true` for
-/// Shutdown.
-fn reply_while_leaving(cmd: ShareCommand, auth_state: &AuthState, share_id: &str) -> bool {
-    let leaving = || anyhow!("this node is leaving share {share_id}");
+/// A left share's whole life here: send the tombstone's ops every announce
+/// tick, and nothing else (no content, no keys, no answers), until a node
+/// that was a member when we left tells us over an authenticated
+/// connection that it no longer lists us in this share
+/// (`access::removal_notices`). Then delete the tombstone, drop the
+/// share's gate entry and leave the topic (the handle is dropped). No
+/// timer: a Shutdown (daemon stopping, `share-remove`) ends it early and
+/// the tombstone stays for the next start.
+#[allow(clippy::too_many_arguments)]
+async fn tombstone_loop(
+    tomb: &Tombstone,
+    ops: &AuthState,
+    topic_handle: &GossipHandle,
+    access: &Access,
+    shares: &SharesMap,
+    data_dir: &Path,
+    cmd_rx: &mut mpsc::Receiver<ShareCommand>,
+    mut notices: tokio::sync::broadcast::Receiver<(MemberId, String)>,
+) -> Result<()> {
+    use tokio::sync::broadcast::error::RecvError;
+    let id = tomb.share.id.as_str();
+    let members = tomb.member_ids();
+    access.set_members(id, members.clone(), &[]).await;
+    tracing::info!(share_id = %id, members = members.len(),
+        "left the share; sending the leave until a member confirms it");
+    let mut tick = tokio::time::interval(ANNOUNCE_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut listening = true;
+    let confirmed_by = loop {
+        tokio::select! {
+            // The first tick completes at once.
+            _ = tick.tick() => publish_auth_ops(topic_handle, ops, id).await,
+            notice = notices.recv(), if listening => match notice {
+                Ok((node, share)) if share == id && members.contains(&node) => break node,
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => listening = false,
+            },
+            Some(cmd) = cmd_rx.recv() => {
+                if reply_while_leaving(cmd, id) {
+                    access.remove_share(id).await;
+                    return Ok(());
+                }
+            }
+        }
+    };
+    access.remove_share(id).await;
+    shares.lock().await.remove(id);
+    tombstone::remove(data_dir, id)?;
+    tracing::info!(share_id = %id, member = %confirmed_by.to_hex(), root = %tomb.share.root_path.display(),
+        "the leave reached a member: left the share and removed its tombstone; its files stay");
+    Ok(())
+}
+
+/// Answer a command for a share being left: only Shutdown is honoured
+/// (returns `true`); Leave is already under way; everything else is
+/// refused.
+fn reply_while_leaving(cmd: ShareCommand, share_id: &str) -> bool {
+    let leaving =
+        || anyhow!("this node has left share {share_id}; it is waiting to reach a member");
     match cmd {
         ShareCommand::Invite { reply, .. } => {
             let _ = reply.send(Err(leaving()));
@@ -1305,9 +1442,7 @@ fn reply_while_leaving(cmd: ShareCommand, auth_state: &AuthState, share_id: &str
             let _ = reply.send(Err(leaving()));
         }
         ShareCommand::Members { reply } => {
-            let mut members = auth_state.members(auth::group_id_for(share_id));
-            members.sort_by_key(|(m, _)| m.0);
-            let _ = reply.send(Ok(members));
+            let _ = reply.send(Err(leaving()));
         }
         ShareCommand::Leave { reply } => {
             let _ = reply.send(Ok(()));
@@ -1362,13 +1497,7 @@ fn auto_rotation(
     if rotation_buffered {
         return AutoRotate::Wait;
     }
-    let rotator = auth_state
-        .members(group_id)
-        .into_iter()
-        .filter(|(_, r)| *r == AuthRole::Owner)
-        .map(|(m, _)| m)
-        .min();
-    if rotator == Some(me) || gap_age >= LEAVE_ROTATE_GRACE {
+    if auth_state.designated_owner(group_id) == Some(me) || gap_age >= LEAVE_ROTATE_GRACE {
         AutoRotate::Now
     } else {
         AutoRotate::Wait
@@ -3339,16 +3468,21 @@ mod tests {
         assert!(auth_state.is_member(group, me_of(&identity)));
     }
 
-    /// `record_leave` saves the Remove and the marker, does nothing more
-    /// the second time, and refuses the only Owner without writing either.
+    /// Leaving keeps only a tombstone: the share's directory and shadow go,
+    /// its files stay, and the only Owner is refused before anything is
+    /// written.
     #[test]
-    fn record_leave_saves_the_remove_and_the_marker() {
-        let (td, config, identity, mut auth_state, _key) = bootstrap("leave-record");
+    fn leaving_replaces_the_share_with_a_tombstone() {
+        let (td, config, identity, mut auth_state, _key) = bootstrap("leave-tomb");
         let group = group_id_for(&config.id);
-        let err = record_leave(td.path(), &config.id, &identity, &mut auth_state).unwrap_err();
+        let share_dir = crate::data_dir::shares_dir(td.path()).join(&config.id);
+        std::fs::create_dir_all(config.root_path.join(PEERDUP_DIR_NAME)).unwrap();
+        std::fs::write(config.root_path.join("notes.txt"), b"mine").unwrap();
+
+        let err = leave_share(td.path(), &config, &identity, &mut auth_state).unwrap_err();
         assert!(format!("{err:#}").contains("only Owner"), "{err:#}");
-        assert!(!share::is_leaving(td.path(), &config.id));
-        assert_eq!(auth_state.required_epoch(), 1);
+        assert!(share_dir.exists());
+        assert!(!tombstone::exists(td.path(), &config.id));
 
         let bob = SigningKey::generate();
         add(&mut auth_state, &identity, group, &bob, AuthRole::Writer);
@@ -3357,13 +3491,65 @@ mod tests {
         for op in auth_state.ops() {
             bobs.apply_remote(op.clone()).unwrap();
         }
-        record_leave(td.path(), &config.id, &bob, &mut bobs).unwrap();
-        assert!(share::is_leaving(td.path(), &config.id));
-        assert!(bobs.has_left(group, me_of(&bob)));
-        let n = bobs.ops().len();
-        assert_eq!(auth::load(td.path(), &config.id).unwrap().ops().len(), n);
-        record_leave(td.path(), &config.id, &bob, &mut bobs).unwrap();
-        assert_eq!(bobs.ops().len(), n, "no second Remove");
+        let tomb = leave_share(td.path(), &config, &bob, &mut bobs).unwrap();
+        assert_eq!(tomb.member_ids(), vec![me_of(&identity)]);
+        assert!(!share_dir.exists(), "config, keys and caches are gone");
+        assert!(!config.root_path.join(PEERDUP_DIR_NAME).exists());
+        assert_eq!(
+            std::fs::read(config.root_path.join("notes.txt")).unwrap(),
+            b"mine"
+        );
+        let (back, ops) = tombstone::load(td.path(), &config.id).unwrap();
+        assert_eq!(back.share.topic, config.topic);
+        assert!(ops.has_left(group, me_of(&bob)));
+        assert!(share::load_all(td.path()).unwrap().is_empty());
+        // The leave arrives at the Owner, which then names the share when
+        // it refuses or closes Bob's connections.
+        let mut owners = auth_state;
+        for op in ops.ops() {
+            let _ = owners.apply_remote(op.clone()).unwrap();
+        }
+        assert_eq!(owners.departed(group), vec![me_of(&bob)]);
+        assert_eq!(owners.designated_owner(group), Some(me_of(&identity)));
+    }
+
+    /// An auth.log that no longer replays (here the only Owner's
+    /// self-removal, which an older version accepted) stops only its own
+    /// share, with one error that names it and says what to do; another
+    /// share in the same data dir loads as usual.
+    #[test]
+    fn a_log_that_no_longer_replays_breaks_only_its_share() {
+        use p2panda_auth::group::{GroupAction, GroupMember};
+        let (td, config, identity, auth_state, _key) = bootstrap("broken-log");
+        let fine =
+            ShareConfig::create("fine".into(), td.path().join("fine"), ShareRole::Sync).unwrap();
+        fine.save(td.path()).unwrap();
+        let g2 = group_id_for(&fine.id);
+        let mut s2 = AuthState::empty_for(g2);
+        s2.create_group(&identity, g2).unwrap();
+        auth::save(td.path(), &fine.id, &s2).unwrap();
+
+        let group = group_id_for(&config.id);
+        let heads = auth_state.ops().iter().map(|o| o.id()).collect();
+        let leave = auth::sign_op(
+            &identity,
+            heads,
+            GroupAction::Remove {
+                member: GroupMember::Individual(me_of(&identity)),
+            },
+            group,
+        );
+        let mut ops = auth_state.ops().to_vec();
+        ops.push(leave);
+        auth::save_ops_to(&auth::auth_log_path(td.path(), &config.id), &ops).unwrap();
+
+        let err = format!("{:#}", load_share_auth(td.path(), &config).unwrap_err());
+        assert!(err.contains(&config.id), "{err}");
+        assert!(err.contains("only Owner"), "{err}");
+        assert!(err.contains("share-remove"), "{err}");
+        assert!(share_problem(td.path(), &config).is_some());
+        assert!(share_problem(td.path(), &fine).is_none());
+        load_share_auth(td.path(), &fine).unwrap();
     }
 
     fn shared_state(epoch: u64) -> ShareState {

@@ -16,6 +16,7 @@ mod rotation;
 mod share;
 mod share_state;
 mod ticket;
+mod tombstone;
 mod transfer;
 mod wire;
 
@@ -100,12 +101,14 @@ enum Cmd {
     /// and still list you; to leave a share, use share-leave. The files in
     /// the share folder stay.
     ShareRemove { id: String },
-    /// Leave a share: sign your own removal, tell the other members, then
-    /// drop the share from this machine. The files in the share folder
-    /// stay. An Owner of the share sends the remaining members a new key,
-    /// so you can't read what they add later; you keep everything up to
-    /// now. The only Owner of a share can't leave it. With --data-dir the
-    /// daemon finishes the leave when it next starts.
+    /// Leave a share: sign your own removal and drop the share from this
+    /// machine, keeping only a small tombstone; the daemon sends the
+    /// removal until a member confirms it (across restarts), then forgets
+    /// the share. The files in the share folder stay. An Owner of the
+    /// share sends the remaining members a new key, so you can't read what
+    /// they add later; you keep everything up to now. The only Owner of a
+    /// share can't leave it. With --data-dir the daemon starts sending
+    /// when it next starts.
     ShareLeave { id: String },
     /// Rotate the encryption key for a share. Generates a new key, appends
     /// it to the keyring (as a new epoch). Old ciphertexts encrypted under
@@ -316,17 +319,38 @@ async fn cmd_share_list() -> Result<()> {
         println!("No shares configured");
         return Ok(());
     }
+    print_shares(
+        shares
+            .into_iter()
+            .map(|(id, name, path, role, _created_at)| (id, role, name, path))
+            .collect(),
+    );
+    Ok(())
+}
+
+/// Role shown for a share whose auth.log doesn't replay.
+const BROKEN: &str = "broken";
+/// Role shown for a share this node left, while its tombstone waits.
+const LEAVING: &str = "leaving";
+
+/// `(id, role, name, path)` rows, with a note after broken and leaving
+/// shares.
+fn print_shares(rows: Vec<(String, String, String, String)>) {
     println!("{:<18} {:<8} {:<20} PATH", "ID", "ROLE", "NAME");
-    for (id, name, path, role, _created_at) in shares {
+    for (id, role, name, path) in rows {
+        let note = match role.as_str() {
+            LEAVING => "  leaving (waiting to reach a member)",
+            BROKEN => "  broken: its auth.log doesn't replay; share-remove it and join again",
+            _ => "",
+        };
         println!(
-            "{:<18} {:<8} {:<20} {}",
+            "{:<18} {:<8} {:<20} {}{note}",
             id,
             role,
             truncate(&name, 20),
             path
         );
     }
-    Ok(())
 }
 
 async fn cmd_share_rotate_key(id: String) -> Result<()> {
@@ -432,18 +456,29 @@ async fn cmd_share_join(ticket_str: String, path: PathBuf) -> Result<()> {
 async fn cmd_share_leave(id: String) -> Result<()> {
     let client = client::DaemonClient::connect().await?;
     client.share_leave(&id).await?;
-    println!("Leaving share {id}.");
+    println!("Left share {id}; its files stay in the share folder.");
     println!(
-        "The daemon tells the other members over the next minute, then removes the share \
-         from this machine. The files in the share folder stay."
+        "The daemon sends the leave until a member confirms it (across restarts), then \
+         forgets the share. Until then share-list shows it as leaving."
     );
     Ok(())
 }
 
+const STILL_LISTED: &str = "warning: this node left the share but no member has confirmed it yet; \
+     the other members still list you as a member until an Owner revokes you";
+
 async fn cmd_share_remove(id: String) -> Result<()> {
     let client = client::DaemonClient::connect().await?;
+    let leaving = client
+        .share_list()
+        .await?
+        .iter()
+        .any(|(i, _, _, role, _)| *i == id && role == LEAVING);
     client.share_remove(&id).await?;
     println!("Removed share {id}");
+    if leaving {
+        eprintln!("{STILL_LISTED}");
+    }
     Ok(())
 }
 
@@ -495,21 +530,38 @@ fn cmd_share_add_direct(
 
 fn cmd_share_list_direct(data_dir: PathBuf) -> Result<()> {
     let configs = share::load_all(&data_dir)?;
-    if configs.is_empty() {
+    let tombstones = tombstone::load_all(&data_dir);
+    if configs.is_empty() && tombstones.is_empty() {
         println!("No shares configured at {:?}", data_dir);
         return Ok(());
     }
-    println!("{:<18} {:<8} {:<20} PATH", "ID", "ROLE", "NAME");
-    for c in configs {
-        let role = format!("{:?}", c.role).to_lowercase();
-        println!(
-            "{:<18} {:<8} {:<20} {}",
-            c.id,
-            role,
-            truncate(&c.name, 20),
-            c.root_path.display()
-        );
+    let mut rows: Vec<(String, String, String, String)> = configs
+        .iter()
+        .map(|c| {
+            let role = if daemon::share_problem(&data_dir, c).is_some() {
+                BROKEN.to_string()
+            } else {
+                role_to_str(c.role).to_string()
+            };
+            (
+                c.id.clone(),
+                role,
+                c.name.clone(),
+                c.root_path.display().to_string(),
+            )
+        })
+        .collect();
+    for (t, _) in tombstones {
+        rows.retain(|r| r.0 != t.share.id);
+        rows.push((
+            t.share.id.clone(),
+            LEAVING.to_string(),
+            t.share.name.clone(),
+            t.share.root_path.display().to_string(),
+        ));
     }
+    rows.sort();
+    print_shares(rows);
     Ok(())
 }
 
@@ -762,27 +814,38 @@ fn cmd_share_join_direct(data_dir: PathBuf, ticket_str: String, path: PathBuf) -
 
 fn cmd_share_leave_direct(data_dir: PathBuf, id: String) -> Result<()> {
     let _lock = lock_for_direct_write(&data_dir)?;
+    if tombstone::exists(&data_dir, &id) {
+        println!("Already leaving share {id}.");
+        return Ok(());
+    }
     let configs = share::load_all(&data_dir)?;
-    if !configs.iter().any(|c| c.id == id) {
-        return Err(anyhow!("share {id} not found"));
-    }
+    let cfg = configs
+        .iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| anyhow!("share {id} not found"))?;
     let identity = identity::load_or_create(&data_dir::identity_path(&data_dir))?;
-    let mut auth_state = auth::load(&data_dir, &id)?;
-    if auth_state.is_empty() {
-        return Err(anyhow!("share {id} has no auth state on disk"));
-    }
-    daemon::record_leave(&data_dir, &id, &identity, &mut auth_state)
+    let mut auth_state = daemon::load_share_auth(&data_dir, cfg)?;
+    daemon::leave_share(&data_dir, cfg, &identity, &mut auth_state)
         .with_context(|| format!("leaving share {id}"))?;
-    println!("Leaving share {id}.");
     println!(
-        "The daemon tells the other members when it next starts (for about a minute), \
-         then removes the share from this machine. The files in the share folder stay."
+        "Left share {id}; its files stay in {}.",
+        cfg.root_path.display()
+    );
+    println!(
+        "The daemon sends the leave when it next starts, until a member confirms it \
+         (across restarts), then forgets the share. Until then share-list shows it as leaving."
     );
     Ok(())
 }
 
 fn cmd_share_remove_direct(data_dir: PathBuf, id: String) -> Result<()> {
     let _lock = lock_for_direct_write(&data_dir)?;
+    if tombstone::exists(&data_dir, &id) {
+        tombstone::remove(&data_dir, &id)?;
+        println!("Removed share {id}");
+        eprintln!("{STILL_LISTED}");
+        return Ok(());
+    }
     let configs = share::load_all(&data_dir)?;
     let root = configs
         .iter()

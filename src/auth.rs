@@ -375,6 +375,74 @@ impl AuthState {
             })
     }
 
+    /// The id of the `Remove` of `member` that it authored itself, if any.
+    pub fn self_removal_of(&self, member: MemberId) -> Option<OpId> {
+        self.ops
+            .iter()
+            .find(|op| {
+                op.author == member
+                    && matches!(
+                        &op.payload.action,
+                        GroupAction::Remove { member: GroupMember::Individual(m) } if *m == member
+                    )
+            })
+            .map(|op| op.id())
+    }
+
+    /// `id` and every op it depends on, directly or not, in the order they
+    /// were applied here: what a peer needs to apply `id`.
+    pub fn causal_past(&self, id: OpId) -> Vec<SignedOp> {
+        let by_id: std::collections::HashMap<OpId, &SignedOp> =
+            self.ops.iter().map(|op| (op.id(), op)).collect();
+        let mut wanted: HashSet<OpId> = HashSet::new();
+        let mut todo = vec![id];
+        while let Some(next) = todo.pop() {
+            if !wanted.insert(next) {
+                continue;
+            }
+            if let Some(op) = by_id.get(&next) {
+                todo.extend(op.deps.iter().copied());
+            }
+        }
+        self.ops
+            .iter()
+            .filter(|op| wanted.contains(&op.id()))
+            .cloned()
+            .collect()
+    }
+
+    /// Nodes removed from the group (by a revocation or by leaving) that
+    /// are not members now. The members-only gate tells them so when they
+    /// connect (`access.rs`), which is how a leaver learns its leave
+    /// arrived.
+    pub fn departed(&self, group_id: MemberId) -> Vec<MemberId> {
+        let mut out: Vec<MemberId> = self
+            .removals_in_effect()
+            .filter_map(|op| match &op.payload.action {
+                GroupAction::Remove {
+                    member: GroupMember::Individual(m),
+                } => Some(*m),
+                _ => None,
+            })
+            .filter(|m| !self.is_member(group_id, *m))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The share's designated Owner: the current Owner with the lowest
+    /// `MemberId`. It mints the key a leave needs first
+    /// (`daemon::auto_rotation`); every node that has the same log picks
+    /// the same one.
+    pub fn designated_owner(&self, group_id: MemberId) -> Option<MemberId> {
+        self.members(group_id)
+            .into_iter()
+            .filter(|(_, r)| *r == AuthRole::Owner)
+            .map(|(m, _)| m)
+            .min()
+    }
+
     /// Construct, sign, and apply a locally-authored op.
     fn author(
         &mut self,
@@ -691,7 +759,12 @@ pub fn auth_log_path(data_dir: &Path, share_id: &str) -> PathBuf {
 /// Replay the auth log from disk into a fresh `AuthState`. Returns an empty
 /// state if no log exists. Verifies every signature on the way in.
 pub fn load(data_dir: &Path, share_id: &str) -> Result<AuthState> {
-    let path = auth_log_path(data_dir, share_id);
+    load_from(&auth_log_path(data_dir, share_id), share_id)
+}
+
+/// `load` for a log at `path` (a share's, or a tombstone's).
+pub fn load_from(path: &Path, share_id: &str) -> Result<AuthState> {
+    let path = path.to_path_buf();
     let group = group_id_for(share_id);
     if !path.exists() {
         return Ok(AuthState::empty_for(group));
@@ -724,15 +797,44 @@ pub fn load(data_dir: &Path, share_id: &str) -> Result<AuthState> {
 }
 
 pub fn save(data_dir: &Path, share_id: &str, state: &AuthState) -> Result<()> {
-    let path = auth_log_path(data_dir, share_id);
+    save_ops_to(&auth_log_path(data_dir, share_id), &state.ops)
+}
+
+/// Write `ops` as an `auth.log` at `path` (atomically, 0600).
+pub fn save_ops_to(path: &Path, ops: &[SignedOp]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create_dir_all {parent:?}"))?;
     }
-    let bytes = bincode::serde::encode_to_vec(&state.ops, bincode::config::standard())
+    let bytes = bincode::serde::encode_to_vec(ops, bincode::config::standard())
         .context("encoding auth log")?;
-    crate::data_dir::write_private_atomic(&path, &bytes)
+    crate::data_dir::write_private_atomic(path, &bytes)
         .with_context(|| format!("writing {path:?}"))?;
     Ok(())
+}
+
+/// Sign an op with arbitrary deps without applying it, as a malicious or
+/// older peer could.
+#[cfg(test)]
+pub(crate) fn sign_op(
+    key: &SigningKey,
+    deps: Vec<OpId>,
+    action: GroupAction<MemberId, ()>,
+    group: MemberId,
+) -> SignedOp {
+    let author = MemberId(*key.verifying_key().as_bytes());
+    let payload = GroupControlMessage {
+        group_id: group,
+        action,
+    };
+    let canonical =
+        bincode::serde::encode_to_vec((&author, &deps, &payload), bincode::config::standard())
+            .unwrap();
+    SignedOp {
+        author,
+        deps,
+        payload,
+        signature: key.sign(&canonical).to_bytes(),
+    }
 }
 
 #[cfg(test)]
