@@ -1147,6 +1147,15 @@ the given port. If two instances on one machine are configured for the same
 port, the second one fails to bind. The CLI exposes `--bt-port` to make this
 explicit.
 
+### A topic nobody reads gets closed
+Holding a `GossipHandle` without ever reading a `GossipSubscription` from
+it is not enough: a tombstone task that only published (it never needs
+what others send) had its topic closed under it after a restart, and
+every later `publish` failed with `channel closed`; the leave never got
+out. `tombstone_loop` therefore subscribes, reads and drops every
+message, and joins the topic again (`gossip.stream`) when a publish
+fails. Any future publish-only task needs the same.
+
 ### Gossip subscription must be live before publishes are seen
 `GossipSubscription` is a `tokio::sync::broadcast` receiver under the hood.
 Publishes that happen before the leecher subscribes are not buffered.
