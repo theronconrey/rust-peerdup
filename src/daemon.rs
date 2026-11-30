@@ -3520,6 +3520,7 @@ mod tests {
     #[test]
     fn a_log_that_no_longer_replays_breaks_only_its_share() {
         use p2panda_auth::group::{GroupAction, GroupMember};
+        use p2panda_auth::traits::Operation;
         let (td, config, identity, auth_state, _key) = bootstrap("broken-log");
         let fine =
             ShareConfig::create("fine".into(), td.path().join("fine"), ShareRole::Sync).unwrap();
@@ -3543,7 +3544,10 @@ mod tests {
         ops.push(leave);
         auth::save_ops_to(&auth::auth_log_path(td.path(), &config.id), &ops).unwrap();
 
-        let err = format!("{:#}", load_share_auth(td.path(), &config).unwrap_err());
+        let Err(err) = load_share_auth(td.path(), &config) else {
+            panic!("a log that doesn't replay loaded");
+        };
+        let err = format!("{err:#}");
         assert!(err.contains(&config.id), "{err}");
         assert!(err.contains("only Owner"), "{err}");
         assert!(err.contains("share-remove"), "{err}");
