@@ -1,0 +1,62 @@
+# Security policy
+
+rust-peerdup handles encryption keys and syncs files between machines, so
+security reports are welcome and taken seriously.
+
+## Reporting a vulnerability
+
+Report privately through GitHub:
+**[open a private security advisory](https://github.com/theronconrey/rust-peerdup/security/advisories/new)**.
+Please don't open a public issue or pull request for a vulnerability.
+
+Include what you can of:
+
+- the version (`rpm -q rust-peerdup`, or the git commit),
+- what an attacker needs (a peer on the share, a revoked member, someone on
+  the same machine, someone on the network, someone holding a ticket),
+- what they get, and steps or a proof of concept.
+
+Never include real invite tickets, `identity.key` or `keys.bin`; make
+throwaway ones.
+
+You'll get an acknowledgement within a week. Fixes are released through
+the [theronconrey/peerdup](https://copr.fedorainfracloud.org/coprs/theronconrey/peerdup/)
+Copr project, and the advisory is published once a fixed build is
+available.
+
+## Supported versions
+
+rust-peerdup is pre-1.0. Only the latest release and `main` get security
+fixes.
+
+## Known limitations
+
+These are known and tracked, so they don't need a report (new angles on
+them do):
+
+- By default peers that can't connect directly meet through n0's public
+  relays, which see who talks to whom (not what). `--relay-url` changes
+  this.
+- Some vendored crates bring their own crypto and CA list instead of
+  following Fedora's crypto-policies (CONTRIBUTING.md, section 3).
+- A member that is offline (or cut off) while someone is revoked still
+  trusts the revoked peer until the revocation reaches it. Until then it
+  serves the revoked peer anything it writes, under the old key, and may
+  pass on that peer's changes; once it catches up it re-encrypts them
+  under the new key and other members accept them. Up-to-date members
+  refuse anything new under the old key, so they don't spread it, but
+  only the revocation reaching the lagging member stops the direct path.
+  Details in `INTEGRATION_NOTES.md`, "Old keys after revocation".
+- A peer revoked from one share that is still a member of another share
+  on the same daemon keeps its connection, and can keep hearing the first
+  share's gossip (announced hashes, clocks, membership changes) over it.
+  It can't fetch that share's files or decrypt anything new
+  (`INTEGRATION_NOTES.md`, "Members-only connections").
+- Shares made before random topics (ticket v4) keep a gossip topic
+  derived from their name, which others can guess; re-create them to get
+  a random one (`INTEGRATION_NOTES.md`, "Share identity and topics").
+- Two Owners revoking or rotating at the same moment can leave the share
+  unable to publish until one of them runs `share-rotate-key` (it fails
+  closed; see "Old keys after revocation").
+
+The threat model is in `INTEGRATION_NOTES.md` ("Threat model: wire-only").

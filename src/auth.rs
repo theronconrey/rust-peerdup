@@ -16,16 +16,15 @@
 use crate::data_dir;
 use anyhow::{anyhow, Context, Result};
 use p2panda_auth::group::resolver::StrongRemove;
-use p2panda_auth::group::{
-    GroupAction, GroupControlMessage, GroupCrdt, GroupCrdtState, GroupMember,
-};
-use p2panda_auth::traits::{IdentityHandle, Operation, OperationId, Orderer};
+use p2panda_auth::group::{GroupAction, GroupCrdt, GroupCrdtState, GroupMember};
+use p2panda_auth::traits::Operation;
 use p2panda_auth::{Access, AccessLevel};
-use p2panda_core::identity::SIGNATURE_LEN;
-use p2panda_core::{PrivateKey, PublicKey, Signature};
+use p2panda_core::{Signature, SigningKey, VerifyingKey};
+
+/// Ed25519 signature length. p2panda-core 0.8 no longer exports it.
+pub const SIGNATURE_LEN: usize = 64;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::convert::Infallible;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,6 +44,11 @@ impl MemberId {
     pub fn from_hex(s: &str) -> Result<Self> {
         if s.len() != 64 {
             return Err(anyhow!("member id hex must be 64 chars (got {})", s.len()));
+        }
+        // Slicing by byte offsets below panics on a multi-byte character, and
+        // this string arrives over D-Bus and the CLI.
+        if !s.is_ascii() {
+            return Err(anyhow!("member id hex must be ASCII"));
         }
         let mut out = [0u8; 32];
         for i in 0..32 {
@@ -67,7 +71,7 @@ impl fmt::Display for MemberId {
     }
 }
 
-impl IdentityHandle for MemberId {}
+impl p2panda_core::Author for MemberId {}
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OpId(pub [u8; 32]);
@@ -88,7 +92,13 @@ impl fmt::Debug for OpId {
     }
 }
 
-impl OperationId for OpId {}
+impl fmt::Display for OpId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl p2panda_core::OperationId for OpId {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -127,11 +137,21 @@ impl fmt::Display for AuthRole {
     }
 }
 
+/// The signed payload of an auth op. p2panda-auth 0.8 dropped its
+/// `GroupControlMessage`; this is the same struct, so an op serialises to
+/// the same bytes and existing `auth.log` files, signatures and op ids stay
+/// valid. Don't reorder or retype its fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupControlMessage {
+    pub group_id: MemberId,
+    pub action: GroupAction<MemberId, ()>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignedOp {
     pub author: MemberId,
     pub deps: Vec<OpId>,
-    pub payload: GroupControlMessage<MemberId, ()>,
+    pub payload: GroupControlMessage,
     #[serde(with = "serde_bytes_64")]
     pub signature: [u8; SIGNATURE_LEN],
 }
@@ -182,7 +202,7 @@ impl SignedOp {
     }
 
     pub fn verify(&self) -> Result<()> {
-        let pubkey = PublicKey::from_bytes(&self.author.0)
+        let pubkey = VerifyingKey::from_bytes(&self.author.0)
             .map_err(|e| anyhow!("invalid author pubkey: {e:?}"))?;
         let sig = Signature::from_bytes(&self.signature);
         if !pubkey.verify(&self.canonical_bytes(), &sig) {
@@ -197,14 +217,16 @@ impl SignedOp {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let (op, _): (Self, _) =
-            bincode::serde::decode_from_slice(bytes, bincode::config::standard())
-                .context("decoding signed op")?;
+        let (op, _): (Self, _) = bincode::serde::decode_from_slice(
+            bytes,
+            bincode::config::standard().with_limit::<MAX_OP_BYTES>(),
+        )
+        .context("decoding signed op")?;
         Ok(op)
     }
 }
 
-impl Operation<MemberId, OpId, GroupControlMessage<MemberId, ()>> for SignedOp {
+impl Operation<MemberId, OpId, ()> for SignedOp {
     fn id(&self) -> OpId {
         self.compute_id()
     }
@@ -214,46 +236,32 @@ impl Operation<MemberId, OpId, GroupControlMessage<MemberId, ()>> for SignedOp {
     fn dependencies(&self) -> Vec<OpId> {
         self.deps.clone()
     }
-    fn payload(&self) -> GroupControlMessage<MemberId, ()> {
-        self.payload.clone()
+    fn group_id(&self) -> MemberId {
+        self.payload.group_id
+    }
+    fn action(&self) -> GroupAction<MemberId, ()> {
+        self.payload.action.clone()
     }
 }
 
-/// We construct operations directly (signed at the application layer) and
-/// only use `GroupCrdt::process`, never `GroupCrdt::prepare` or the
-/// high-level `Groups` API. So the orderer's `next_message` hook is never
-/// called; the other two methods are stubbed to be inert.
-#[derive(Debug, Default, Clone)]
-pub struct NoOpOrderer;
+/// Largest `auth.log` we read: about 80,000 ops.
+pub const MAX_AUTH_LOG_BYTES: usize = 16 * 1024 * 1024;
 
-impl Orderer<MemberId, OpId, GroupControlMessage<MemberId, ()>> for NoOpOrderer {
-    type State = ();
-    type Operation = SignedOp;
-    type Error = Infallible;
+/// Largest single encoded op: an op's deps are the heads it was authored
+/// on, so this is generous.
+pub const MAX_OP_BYTES: usize = 64 * 1024;
 
-    fn next_message(
-        _y: Self::State,
-        _payload: &GroupControlMessage<MemberId, ()>,
-    ) -> Result<(Self::State, Self::Operation), Self::Error> {
-        unreachable!("peerdup constructs auth ops directly via AuthState::*")
-    }
+/// Cap on ops buffered while their dependencies are missing.
+const MAX_PENDING_OPS: usize = 256;
 
-    fn queue(y: Self::State, _msg: &Self::Operation) -> Result<Self::State, Self::Error> {
-        Ok(y)
-    }
-
-    fn next_ready_message(
-        y: Self::State,
-    ) -> Result<(Self::State, Option<Self::Operation>), Self::Error> {
-        Ok((y, None))
-    }
-}
-
-type Resolver = StrongRemove<MemberId, OpId, (), SignedOp>;
-type Crdt = GroupCrdt<MemberId, OpId, (), Resolver, NoOpOrderer>;
-type CrdtState = GroupCrdtState<MemberId, OpId, (), NoOpOrderer>;
+type Resolver = StrongRemove<MemberId, OpId, SignedOp, ()>;
+type Crdt = GroupCrdt<MemberId, OpId, SignedOp, (), Resolver>;
+type CrdtState = GroupCrdtState<MemberId, OpId, SignedOp, ()>;
 
 pub struct AuthState {
+    /// The share's group. Every op must be for it, and the first one must
+    /// be its `Create`.
+    group: MemberId,
     crdt: CrdtState,
     /// Causally-ordered log of applied operations. Mirrors `auth.log` on disk.
     ops: Vec<SignedOp>,
@@ -263,9 +271,12 @@ pub struct AuthState {
 }
 
 impl AuthState {
-    pub fn empty() -> Self {
+    /// An empty state for `group`. Its first op must be that group's
+    /// `Create`; ops for any other group are refused.
+    pub fn empty_for(group: MemberId) -> Self {
         Self {
-            crdt: CrdtState::new(()),
+            group,
+            crdt: CrdtState::new(),
             ops: Vec::new(),
             pending: Vec::new(),
         }
@@ -279,15 +290,23 @@ impl AuthState {
         self.ops.is_empty()
     }
 
+    /// Ops held back because a dependency hasn't arrived.
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
     /// Author and apply the group's `Create` operation. Self becomes manager.
-    pub fn create_group(&mut self, my_key: &PrivateKey, group_id: MemberId) -> Result<SignedOp> {
+    pub fn create_group(&mut self, my_key: &SigningKey, group_id: MemberId) -> Result<SignedOp> {
+        if group_id != self.group {
+            return Err(anyhow!("this auth state is for another group"));
+        }
         if !self.ops.is_empty() {
             return Err(anyhow!(
                 "auth state already has {} operation(s); refusing to re-create group",
                 self.ops.len()
             ));
         }
-        let me = MemberId(*my_key.public_key().as_bytes());
+        let me = MemberId(*my_key.verifying_key().as_bytes());
         let action = GroupAction::Create {
             initial_members: vec![(GroupMember::Individual(me), Access::manage())],
         };
@@ -296,7 +315,7 @@ impl AuthState {
 
     pub fn add_member(
         &mut self,
-        my_key: &PrivateKey,
+        my_key: &SigningKey,
         group_id: MemberId,
         new_member: MemberId,
         role: AuthRole,
@@ -310,7 +329,7 @@ impl AuthState {
 
     pub fn remove_member(
         &mut self,
-        my_key: &PrivateKey,
+        my_key: &SigningKey,
         group_id: MemberId,
         member: MemberId,
     ) -> Result<SignedOp> {
@@ -323,12 +342,12 @@ impl AuthState {
     /// Construct, sign, and apply a locally-authored op.
     fn author(
         &mut self,
-        my_key: &PrivateKey,
+        my_key: &SigningKey,
         group_id: MemberId,
         action: GroupAction<MemberId, ()>,
     ) -> Result<SignedOp> {
-        let me = MemberId(*my_key.public_key().as_bytes());
-        let deps: Vec<OpId> = self.crdt.inner.heads().into_iter().collect();
+        let me = MemberId(*my_key.verifying_key().as_bytes());
+        let deps: Vec<OpId> = self.crdt.inner.heads(&[self.group]).into_iter().collect();
         let payload = GroupControlMessage { group_id, action };
         let canonical =
             bincode::serde::encode_to_vec((&me, &deps, &payload), bincode::config::standard())
@@ -351,14 +370,31 @@ impl AuthState {
     /// arrival. Returns `true` if the op was newly applied.
     pub fn apply_remote(&mut self, op: SignedOp) -> Result<bool> {
         op.verify().context("verifying remote auth op")?;
+        // One AuthState is one share's group. Ops for any other group are
+        // someone else's (or an attempt to mix logs) and are refused.
+        if op.payload.group_id != self.group {
+            return Err(anyhow!(
+                "auth op is for a different group ({:?}, this share is {:?})",
+                op.payload.group_id,
+                self.group
+            ));
+        }
         let op_id = op.id();
         if self.ops.iter().any(|o| o.id() == op_id) || self.pending.iter().any(|o| o.id() == op_id)
         {
             return Ok(false);
         }
+        self.check_shape(&op)?;
 
         let known: HashSet<OpId> = self.ops.iter().map(|o| o.id()).collect();
         if !op.deps.iter().all(|d| known.contains(d)) {
+            // Anyone with a keypair can sign ops with made-up deps; don't
+            // let them grow this without bound.
+            if self.pending.len() >= MAX_PENDING_OPS {
+                return Err(anyhow!(
+                    "too many auth ops waiting for dependencies ({MAX_PENDING_OPS}); dropping"
+                ));
+            }
             self.pending.push(op);
             return Ok(false);
         }
@@ -368,11 +404,96 @@ impl AuthState {
         Ok(true)
     }
 
+    /// A group has exactly one `Create`, its root: it has no deps and is
+    /// the first op applied. Every other op builds on earlier ones. A
+    /// second `Create`, signed by anyone, would otherwise be processed by
+    /// p2panda-auth as a fresh group definition (review finding 1; see
+    /// INTEGRATION_NOTES.md, "p2panda-auth: a second Create resets group
+    /// state").
+    fn check_shape(&self, op: &SignedOp) -> Result<()> {
+        match &op.payload.action {
+            GroupAction::Create { .. } => {
+                if !op.deps.is_empty() {
+                    return Err(anyhow!("refusing a Create with dependencies"));
+                }
+                if !self.ops.is_empty() {
+                    return Err(anyhow!(
+                        "refusing a second Create for an existing group (from {})",
+                        op.author.to_hex()
+                    ));
+                }
+            }
+            _ => {
+                if op.deps.is_empty() {
+                    return Err(anyhow!(
+                        "refusing an auth op with no dependencies that is not the group's Create"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn process(&mut self, op: SignedOp) -> Result<()> {
-        let prev = std::mem::replace(&mut self.crdt, CrdtState::new(()));
-        let next = Crdt::process(prev, &op).map_err(|e| anyhow!("auth crdt error: {e:?}"))?;
-        self.crdt = next;
-        self.ops.push(op);
+        // Crdt::process takes the state by value, and GroupCrdtState isn't
+        // Clone, so on failure the state it was given is gone. Rebuild it
+        // from the ops already applied (they applied once, so they apply
+        // again) rather than leaving an empty group behind, which would then
+        // reject every rotation.
+        self.check_self_remove(&op)?;
+        let prev = std::mem::replace(&mut self.crdt, CrdtState::new());
+        match Crdt::process(prev, &op) {
+            Ok(next) => {
+                self.crdt = next;
+                self.ops.push(op);
+                Ok(())
+            }
+            Err(e) => {
+                self.rebuild_from_log()?;
+                Err(anyhow!("auth crdt error: {e:?}"))
+            }
+        }
+    }
+
+    /// p2panda-auth 0.7 lets any member sign its own `Remove` (upstream
+    /// #1234; 0.5.2 required a manager). peerdup counts every `Remove` in
+    /// effect toward the required key epoch, and only an Owner's revocation
+    /// rotates the key, so a Reader's self-removal would raise the required
+    /// epoch past every key and stop the share. Refuse it unless the author
+    /// was an Owner at the op's dependencies, which is what 0.5.2 accepted.
+    /// Runs with the op's dependencies applied.
+    fn check_self_remove(&self, op: &SignedOp) -> Result<()> {
+        let GroupAction::Remove {
+            member: GroupMember::Individual(removed),
+        } = &op.payload.action
+        else {
+            return Ok(());
+        };
+        if *removed != op.author {
+            return Ok(());
+        }
+        let heads: HashSet<OpId> = op.deps.iter().copied().collect();
+        let members = Crdt::members_at(&self.crdt, heads, self.group)
+            .map_err(|e| anyhow!("auth crdt error: {e:?}"))?;
+        let was_owner = members
+            .iter()
+            .any(|(m, a)| *m == op.author && a.level == AccessLevel::Manage);
+        if !was_owner {
+            return Err(anyhow!(
+                "refusing a self-removal by a non-Owner ({})",
+                op.author.to_hex()
+            ));
+        }
+        Ok(())
+    }
+
+    fn rebuild_from_log(&mut self) -> Result<()> {
+        let mut crdt = CrdtState::new();
+        for op in &self.ops {
+            crdt = Crdt::process(crdt, op)
+                .map_err(|e| anyhow!("rebuilding auth state from its log: {e:?}"))?;
+        }
+        self.crdt = crdt;
         Ok(())
     }
 
@@ -391,6 +512,64 @@ impl AuthState {
                 None => return Ok(()),
             }
         }
+    }
+
+    /// The group this state belongs to.
+    pub fn group_id(&self) -> MemberId {
+        self.group
+    }
+
+    /// `member`'s current role in `group_id`, if it is a member.
+    pub fn role_of(&self, group_id: MemberId, member: MemberId) -> Option<AuthRole> {
+        self.members(group_id)
+            .into_iter()
+            .find(|(m, _)| *m == member)
+            .map(|(_, r)| r)
+    }
+
+    /// Only Owners may invite or revoke. Checked before authoring, so a
+    /// non-Owner gets a clear error rather than a CRDT rejection.
+    pub fn require_owner(&self, group_id: MemberId, identity: &SigningKey) -> Result<()> {
+        let me = MemberId(*identity.verifying_key().as_bytes());
+        let is_owner = self
+            .members(group_id)
+            .into_iter()
+            .any(|(m, role)| m == me && role == AuthRole::Owner);
+        if is_owner {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "only an Owner of this share can invite or revoke members"
+            ))
+        }
+    }
+
+    /// Removals in effect: `Remove` ops in the log that p2panda-auth's
+    /// strong-remove resolver didn't filter out. A filtered op (say, one a
+    /// removed Owner authored concurrently with, or backdated before, its
+    /// own removal) never took effect, so it isn't counted; otherwise a
+    /// revoked Owner could raise the count at will and freeze the share. An
+    /// op in a mutual-remove cycle is in the filter too but does take
+    /// effect (everyone in the cycle is removed), so it counts.
+    pub fn removals(&self) -> u64 {
+        let inner = &self.crdt.inner;
+        self.ops
+            .iter()
+            .filter(|op| matches!(op.payload.action, GroupAction::Remove { .. }))
+            .map(|op| op.id())
+            .filter(|id| !inner.ignore.contains(id) || inner.mutual_removes.contains(id))
+            .count() as u64
+    }
+
+    /// The lowest key epoch new content may be encrypted under, as far as
+    /// this node's view of the membership goes: `1 + removals()`. Every
+    /// revocation rotates the key once (`share-revoke`, daemon and direct
+    /// mode), so after `n` removals keys up to epoch `n` are held by at
+    /// least one removed member. Demotions don't count: a demoted member
+    /// keeps read access. See `epochs::required` for the floor that a key
+    /// fork adds, and INTEGRATION_NOTES.md, "Old keys after revocation".
+    pub fn required_epoch(&self) -> u64 {
+        1 + self.removals()
     }
 
     pub fn members(&self, group_id: MemberId) -> Vec<(MemberId, AuthRole)> {
@@ -430,14 +609,23 @@ pub fn auth_log_path(data_dir: &Path, share_id: &str) -> PathBuf {
 /// state if no log exists. Verifies every signature on the way in.
 pub fn load(data_dir: &Path, share_id: &str) -> Result<AuthState> {
     let path = auth_log_path(data_dir, share_id);
+    let group = group_id_for(share_id);
     if !path.exists() {
-        return Ok(AuthState::empty());
+        return Ok(AuthState::empty_for(group));
     }
     let bytes = fs::read(&path).with_context(|| format!("reading {path:?}"))?;
-    let (ops, _): (Vec<SignedOp>, _) =
-        bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
-            .with_context(|| format!("decoding {path:?}"))?;
-    let mut state = AuthState::empty();
+    if bytes.len() > MAX_AUTH_LOG_BYTES {
+        return Err(anyhow!(
+            "{path:?} is {} bytes, over the {MAX_AUTH_LOG_BYTES}-byte limit",
+            bytes.len()
+        ));
+    }
+    let (ops, _): (Vec<SignedOp>, _) = bincode::serde::decode_from_slice(
+        &bytes,
+        bincode::config::standard().with_limit::<MAX_AUTH_LOG_BYTES>(),
+    )
+    .with_context(|| format!("decoding {path:?}"))?;
+    let mut state = AuthState::empty_for(group);
     for op in ops {
         state
             .apply_remote(op)
@@ -465,15 +653,158 @@ pub fn save(data_dir: &Path, share_id: &str, state: &AuthState) -> Result<()> {
 }
 
 #[cfg(test)]
+mod from_hex_tests {
+    use super::MemberId;
+
+    #[test]
+    fn non_ascii_of_the_right_length_is_an_error_not_a_panic() {
+        // 64 bytes, but 'é' is two bytes, so byte offsets split it.
+        let s = format!("{}é{}", "a".repeat(31), "b".repeat(31));
+        assert_eq!(s.len(), 64);
+        assert!(MemberId::from_hex(&s).is_err());
+    }
+
+    #[test]
+    fn round_trips() {
+        let id = MemberId([0xab; 32]);
+        assert_eq!(MemberId::from_hex(&id.to_hex()).unwrap(), id);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn fresh_key() -> PrivateKey {
-        PrivateKey::new()
+    fn fresh_key() -> SigningKey {
+        SigningKey::generate()
     }
 
-    fn me_of(k: &PrivateKey) -> MemberId {
-        MemberId(*k.public_key().as_bytes())
+    fn me_of(k: &SigningKey) -> MemberId {
+        MemberId(*k.verifying_key().as_bytes())
+    }
+
+    #[test]
+    fn a_rejected_op_does_not_empty_the_group() {
+        let alice = fresh_key();
+        let bob = fresh_key();
+        let carol = fresh_key();
+        let group = group_id_for("share-reject");
+        let mut state = AuthState::empty_for(group);
+        state.create_group(&alice, group).unwrap();
+        state
+            .add_member(&alice, group, me_of(&bob), AuthRole::Writer)
+            .unwrap();
+        // A Writer can't add members. Whether the CRDT errors or ignores
+        // the op, the existing membership must survive.
+        let _ = state.add_member(&bob, group, me_of(&carol), AuthRole::Writer);
+        assert!(state.is_member(group, me_of(&alice)));
+        assert!(state.is_member(group, me_of(&bob)));
+        assert!(!state.is_member(group, me_of(&carol)));
+    }
+
+    /// Sign an op with arbitrary deps, the way a malicious peer can.
+    fn forge(
+        key: &SigningKey,
+        deps: Vec<OpId>,
+        action: GroupAction<MemberId, ()>,
+        group: MemberId,
+    ) -> SignedOp {
+        let author = me_of(key);
+        let payload = GroupControlMessage {
+            group_id: group,
+            action,
+        };
+        let canonical =
+            bincode::serde::encode_to_vec((&author, &deps, &payload), bincode::config::standard())
+                .unwrap();
+        SignedOp {
+            author,
+            deps,
+            payload,
+            signature: key.sign(&canonical).to_bytes(),
+        }
+    }
+
+    fn sorted_members(state: &AuthState, group: MemberId) -> Vec<(MemberId, AuthRole)> {
+        let mut m = state.members(group);
+        m.sort_by_key(|(id, _)| id.0);
+        m
+    }
+
+    /// Review finding 1: a second `Create` for an existing group, signed
+    /// by a Reader or by someone outside the share, must not reset the
+    /// group or hand the attacker a role.
+    #[test]
+    fn stranger_create_for_existing_group_is_refused() {
+        let owner = fresh_key();
+        let writer = fresh_key();
+        let reader = fresh_key();
+        let stranger = fresh_key();
+        let group = group_id_for("share-takeover");
+        let mut state = AuthState::empty_for(group);
+        state.create_group(&owner, group).unwrap();
+        state
+            .add_member(&owner, group, me_of(&writer), AuthRole::Writer)
+            .unwrap();
+        state
+            .add_member(&owner, group, me_of(&reader), AuthRole::Reader)
+            .unwrap();
+        let before = sorted_members(&state, group);
+
+        for (attacker, role_before) in [(&reader, Some(AuthRole::Reader)), (&stranger, None)] {
+            let create = |deps: Vec<OpId>| {
+                forge(
+                    attacker,
+                    deps,
+                    GroupAction::Create {
+                        initial_members: vec![(
+                            GroupMember::Individual(me_of(attacker)),
+                            Access::manage(),
+                        )],
+                    },
+                    group,
+                )
+            };
+            // A Create with no deps (a fresh root) and one built on the
+            // current heads (as if authored with a full copy of the log).
+            let heads: Vec<OpId> = state.crdt.inner.heads(&[group]).into_iter().collect();
+            for op in [create(Vec::new()), create(heads)] {
+                let _ = state.apply_remote(op);
+                assert_eq!(
+                    sorted_members(&state, group),
+                    before,
+                    "a forged Create changed the membership"
+                );
+                assert_eq!(state.role_of(group, me_of(attacker)), role_before);
+            }
+        }
+    }
+
+    #[test]
+    fn ops_for_another_group_are_refused() {
+        let alice = fresh_key();
+        let group_a = group_id_for("share-a");
+        let group_b = group_id_for("share-b");
+        let mut a = AuthState::empty_for(group_a);
+        a.create_group(&alice, group_a).unwrap();
+        let mut b = AuthState::empty_for(group_b);
+        let op_b = b.create_group(&alice, group_b).unwrap();
+        let err = a.apply_remote(op_b).unwrap_err().to_string();
+        assert!(err.contains("different group"), "{err}");
+    }
+
+    #[test]
+    fn only_owners_may_invite_or_revoke() {
+        let alice = fresh_key();
+        let bob = fresh_key();
+        let group = group_id_for("share-owner");
+        let mut state = AuthState::empty_for(group);
+        state.create_group(&alice, group).unwrap();
+        state
+            .add_member(&alice, group, me_of(&bob), AuthRole::Writer)
+            .unwrap();
+        state.require_owner(group, &alice).unwrap();
+        assert!(state.require_owner(group, &bob).is_err());
     }
 
     #[test]
@@ -482,7 +813,7 @@ mod tests {
         let bob = fresh_key();
         let group = group_id_for("share-1");
 
-        let mut state = AuthState::empty();
+        let mut state = AuthState::empty_for(group);
         let _create_op = state.create_group(&alice, group).unwrap();
         let _add_op = state
             .add_member(&alice, group, me_of(&bob), AuthRole::Writer)
@@ -503,7 +834,7 @@ mod tests {
         let alice = fresh_key();
         let group = group_id_for("share-roundtrip");
 
-        let mut state = AuthState::empty();
+        let mut state = AuthState::empty_for(group);
         let op = state.create_group(&alice, group).unwrap();
 
         let bytes = op.encode().unwrap();
@@ -519,7 +850,7 @@ mod tests {
     fn tampered_op_fails_verify() {
         let alice = fresh_key();
         let group = group_id_for("share-tamper");
-        let mut state = AuthState::empty();
+        let mut state = AuthState::empty_for(group);
         let op = state.create_group(&alice, group).unwrap();
 
         let mut bad = op.clone();
@@ -538,14 +869,14 @@ mod tests {
         let group = group_id_for("share-converge");
 
         // Alice authors locally.
-        let mut alice_state = AuthState::empty();
+        let mut alice_state = AuthState::empty_for(group);
         let op1 = alice_state.create_group(&alice, group).unwrap();
         let op2 = alice_state
             .add_member(&alice, group, me_of(&bob), AuthRole::Reader)
             .unwrap();
 
         // Bob replays from gossip in original order.
-        let mut bob_state = AuthState::empty();
+        let mut bob_state = AuthState::empty_for(group);
         assert!(bob_state.apply_remote(op1.clone()).unwrap());
         assert!(bob_state.apply_remote(op2.clone()).unwrap());
 
@@ -562,13 +893,13 @@ mod tests {
         let bob = fresh_key();
         let group = group_id_for("share-ooo");
 
-        let mut alice_state = AuthState::empty();
+        let mut alice_state = AuthState::empty_for(group);
         let op1 = alice_state.create_group(&alice, group).unwrap();
         let op2 = alice_state
             .add_member(&alice, group, me_of(&bob), AuthRole::Writer)
             .unwrap();
 
-        let mut bob_state = AuthState::empty();
+        let mut bob_state = AuthState::empty_for(group);
         // Apply op2 first; it has an unmet dep so it stays pending.
         assert!(!bob_state.apply_remote(op2.clone()).unwrap());
         assert!(bob_state.members(group).is_empty());
@@ -588,7 +919,7 @@ mod tests {
     fn duplicate_apply_is_a_noop() {
         let alice = fresh_key();
         let group = group_id_for("share-dup");
-        let mut state = AuthState::empty();
+        let mut state = AuthState::empty_for(group);
         let op = state.create_group(&alice, group).unwrap();
 
         // The locally-applied op was already added; replaying it should be a noop.
@@ -601,7 +932,7 @@ mod tests {
         let alice = fresh_key();
         let bob = fresh_key();
         let group = group_id_for("share-revoke");
-        let mut state = AuthState::empty();
+        let mut state = AuthState::empty_for(group);
         state.create_group(&alice, group).unwrap();
         state
             .add_member(&alice, group, me_of(&bob), AuthRole::Writer)
@@ -611,6 +942,139 @@ mod tests {
         state.remove_member(&alice, group, me_of(&bob)).unwrap();
         assert!(!state.is_member(group, me_of(&bob)));
         assert!(state.is_member(group, me_of(&alice)));
+    }
+
+    #[test]
+    fn required_epoch_counts_removals() {
+        let alice = fresh_key();
+        let (bob, carol) = (fresh_key(), fresh_key());
+        let group = group_id_for("share-required");
+        let mut state = AuthState::empty_for(group);
+        state.create_group(&alice, group).unwrap();
+        assert_eq!(state.required_epoch(), 1, "create");
+        state
+            .add_member(&alice, group, me_of(&bob), AuthRole::Writer)
+            .unwrap();
+        state
+            .add_member(&alice, group, me_of(&carol), AuthRole::Reader)
+            .unwrap();
+        assert_eq!(state.required_epoch(), 1, "add, add");
+        state.remove_member(&alice, group, me_of(&bob)).unwrap();
+        assert_eq!(state.required_epoch(), 2, "remove");
+        state
+            .add_member(&alice, group, me_of(&bob), AuthRole::Writer)
+            .unwrap();
+        assert!(state.is_member(group, me_of(&bob)));
+        assert_eq!(state.required_epoch(), 2, "remove, re-add");
+        state.remove_member(&alice, group, me_of(&carol)).unwrap();
+        assert_eq!(state.required_epoch(), 3, "second remove");
+
+        // A peer replaying the log reaches the same number.
+        let mut replica = AuthState::empty_for(group);
+        for op in state.ops() {
+            replica.apply_remote(op.clone()).unwrap();
+        }
+        assert_eq!(replica.required_epoch(), 3);
+    }
+
+    /// A removed Owner can still sign ops whose deps predate its removal;
+    /// they validate at those deps. The resolver filters them, and they
+    /// must not count, or a revoked Owner could freeze the share by
+    /// raising the required epoch past every key.
+    #[test]
+    fn a_removed_owners_backdated_removal_does_not_count() {
+        let alice = fresh_key();
+        let (mallory, carol) = (fresh_key(), fresh_key());
+        let group = group_id_for("share-backdated");
+        let mut state = AuthState::empty_for(group);
+        state.create_group(&alice, group).unwrap();
+        state
+            .add_member(&alice, group, me_of(&mallory), AuthRole::Owner)
+            .unwrap();
+        state
+            .add_member(&alice, group, me_of(&carol), AuthRole::Writer)
+            .unwrap();
+        let before: Vec<OpId> = state.crdt.inner.heads(&[group]).into_iter().collect();
+        state.remove_member(&alice, group, me_of(&mallory)).unwrap();
+        assert_eq!(state.required_epoch(), 2);
+
+        let backdated = forge(
+            &mallory,
+            before,
+            GroupAction::Remove {
+                member: GroupMember::Individual(me_of(&carol)),
+            },
+            group,
+        );
+        // Applied and filtered, or refused: either way it changes nothing.
+        let _ = state.apply_remote(backdated);
+        assert_eq!(state.required_epoch(), 2);
+        assert!(state.is_member(group, me_of(&carol)));
+        assert!(!state.is_member(group, me_of(&mallory)));
+    }
+
+    /// p2panda-auth 0.8 itself applies a Reader's self-removal; our guard
+    /// refuses it, so the required epoch doesn't move without a rotation.
+    #[test]
+    fn a_readers_self_removal_is_refused() {
+        let alice = fresh_key();
+        let bob = fresh_key();
+        let group = group_id_for("share-self-remove");
+        let mut state = AuthState::empty_for(group);
+        state.create_group(&alice, group).unwrap();
+        state
+            .add_member(&alice, group, me_of(&bob), AuthRole::Reader)
+            .unwrap();
+        let heads: Vec<OpId> = state.crdt.inner.heads(&[group]).into_iter().collect();
+        let leave = forge(
+            &bob,
+            heads,
+            GroupAction::Remove {
+                member: GroupMember::Individual(me_of(&bob)),
+            },
+            group,
+        );
+
+        // Upstream, without our guard: the CRDT takes it.
+        let mut raw = CrdtState::new();
+        for op in state.ops() {
+            raw = Crdt::process(raw, op).unwrap();
+        }
+        let raw = Crdt::process(raw, &leave).expect("0.8 accepts a self-removal");
+        assert!(!raw.members(group).iter().any(|(m, _)| *m == me_of(&bob)));
+
+        // Through AuthState: refused, nothing changes.
+        assert!(state.apply_remote(leave).is_err());
+        assert!(state.is_member(group, me_of(&bob)));
+        assert_eq!(state.required_epoch(), 1);
+    }
+
+    /// `auth.log` bytes for a fixed log. Recorded on p2panda-auth 0.5.2
+    /// (CI run 45930566953) and unchanged on 0.8, so logs already on disk
+    /// keep loading. Never reorder or retype `GroupControlMessage`'s fields.
+    /// Ed25519 signing is deterministic and the log is linear (one head at
+    /// each step), so the bytes are too. A dependency bump that changes the
+    /// serialised shape of an op (and so every signature and op id) fails
+    /// here instead of on users' disks.
+    const GOLDEN_AUTH_LOG_HEX: &str = "048a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c00388caa2dcdd877f0bf3e0fff6d45467419de4af125c4ba46a1f6c172a951e26d0001008a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0003406d1e03f7c8eae48127727bd726c1ea64e10290dc32854859b80aec8a2ace59e6c43785b5d7fdbf56b234d76528e516f4853acfd6e4996ce80ca00945469ce50e8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c01b181280d3b841f49a5e64624586e25cb5a678a5a930fdbe3bcbfc6d9fc92ad20388caa2dcdd877f0bf3e0fff6d45467419de4af125c4ba46a1f6c172a951e26d01008139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b3940002405dd89445d86b3ea21f000bb0dcc4137d992dc5da2cff0969366811d7a7d6cf94d2d663a7bb76732bd7a73b75f89f800c0d72cc6655ac9635ff48eb0a8939b1018a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c01abc38666cb2bb1d59987578cda04c1b266099fc99e2f4224f8edad7f22f74d72388caa2dcdd877f0bf3e0fff6d45467419de4af125c4ba46a1f6c172a951e26d0100ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1000140ce5d0e0c1dac5e1769921d0e13963c9de8219428799c8f4dfb9de204ed9c8368e5b9cce316d6eeee5017f803d36313fde269198488a347b296e3eb2fcce2a30a8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c01e5cff498627b6f92a69fc59c752a650c8f1ad8afab30214d734ba2f8d358fb39388caa2dcdd877f0bf3e0fff6d45467419de4af125c4ba46a1f6c172a951e26d02008139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b39440d4cea867aeef19f89335b2b8cfca7fe07a5cb8331e02151a06d84ef7f5d5b0eb72d3ba74dad7b099eab53cad64d3568d3d9a6789175d9dc33561cb36c4bd7f03";
+
+    #[test]
+    fn golden_auth_log_is_byte_stable() {
+        let key = |b: u8| SigningKey::from_bytes(&[b; 32]);
+        let (alice, bob, carol) = (key(1), key(2), key(3));
+        let group = group_id_for("golden-share");
+        let mut state = AuthState::empty_for(group);
+        state.create_group(&alice, group).unwrap();
+        state
+            .add_member(&alice, group, me_of(&bob), AuthRole::Writer)
+            .unwrap();
+        state
+            .add_member(&alice, group, me_of(&carol), AuthRole::Reader)
+            .unwrap();
+        state.remove_member(&alice, group, me_of(&bob)).unwrap();
+        let bytes = bincode::serde::encode_to_vec(&state.ops, bincode::config::standard()).unwrap();
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, GOLDEN_AUTH_LOG_HEX, "auth.log encoding changed");
     }
 
     #[test]

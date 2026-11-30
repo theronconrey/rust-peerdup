@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT
+mod access;
+mod announce;
 mod auth;
+mod bootstrap;
 mod client;
 mod clock;
 mod crypto;
 mod daemon;
 mod data_dir;
+mod epochs;
 mod identity;
 mod ipc;
 mod lock;
@@ -12,6 +16,8 @@ mod rotation;
 mod share;
 mod share_state;
 mod ticket;
+mod transfer;
+mod wire;
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
@@ -25,7 +31,7 @@ use std::path::PathBuf;
     about = "p2panda + librqbit folder sync"
 )]
 struct Cli {
-    /// Override data directory. Default: $XDG_DATA_HOME/peerdup on Linux.
+    /// Override data directory. Default: $XDG_DATA_HOME/rust-peerdup on Linux.
     ///
     /// **Routing semantics (Phase 7):**
     ///
@@ -46,34 +52,45 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the daemon: bring up panda + librqbit, run all configured shares
-    /// concurrently until SIGINT/SIGTERM. Registers `org.peerdup.Daemon1`
-    /// on the session bus so the CLI can drive it live.
+    /// Run the daemon: bring up p2panda gossip and the blob store, run all
+    /// configured shares concurrently until SIGINT/SIGTERM. Registers
+    /// `org.peerdup.Daemon1` on the session bus so the CLI can drive it live.
     Serve {
-        /// BitTorrent listen port. Defaults to 41000. Pick distinct ports
-        /// for two daemons on one machine.
-        #[arg(long, default_value_t = 41000)]
-        bt_port: u16,
+        /// Ignored. File transfer no longer uses a BitTorrent port; kept so
+        /// existing units and scripts that pass it keep working.
+        #[arg(long, hide = true)]
+        bt_port: Option<u16>,
         /// Skip D-Bus session-bus registration. Useful for headless test
         /// rigs that don't have a session bus or want to avoid bus-name
         /// collisions across multiple in-process daemons. The daemon also
         /// auto-skips IPC when no session bus is detected.
         #[arg(long, default_value_t = false)]
         no_dbus: bool,
+        /// Relay server for reaching peers behind NAT; repeat for more.
+        /// Replaces the default, n0's public relays (rate-limited, meant
+        /// for development). Relayed traffic is end-to-end encrypted.
+        #[arg(long = "relay-url", value_name = "URL")]
+        relay_urls: Vec<String>,
+        /// Use no relay at all. Peers on other networks are then reachable
+        /// only at a directly routable address.
+        #[arg(long, default_value_t = false, conflicts_with = "relay_urls")]
+        no_relay: bool,
     },
     /// Add a new share. With `--data-dir` set, writes to disk directly
     /// (Phase 2 semantics; daemon restart required to pick up). Without
     /// `--data-dir`, calls `ShareAdd` over D-Bus on the running daemon.
     ShareAdd {
-        /// Logical topic string. Hashed into the gossip topic id; both peers
-        /// must use the same topic to find each other.
-        #[arg(long)]
-        topic: String,
-        /// Path to the folder this share covers. For seeders, this is the
-        /// source. For leechers, this is where files will be written.
+        /// A name for the share, shown by share-list and carried in
+        /// invites. Just a label: the share's id and gossip topic come from
+        /// a random secret made here, so two shares with the same name are
+        /// different shares. (--topic is the old spelling.)
+        #[arg(long, alias = "topic")]
+        name: String,
+        /// Path to the folder this share covers.
         #[arg(long)]
         path: PathBuf,
-        /// Role for this peer in the share.
+        /// Role for this peer in the share. Only sync runs; seed and leech
+        /// are disabled because they are not encrypted.
         #[arg(long, value_enum)]
         role: ShareRole,
     },
@@ -92,7 +109,8 @@ enum Cmd {
         /// Invitee's 64-char hex public key (from `peerdup whoami` on their
         /// machine). The new `Add` op binds this key as a member.
         invitee_pubkey: String,
-        /// Transport role to suggest for the receiving peer (Seed/Leech/Sync).
+        /// Transport role to suggest for the receiving peer. Only sync runs;
+        /// seed and leech are disabled because they are not encrypted.
         #[arg(long, value_enum, default_value = "sync")]
         role: ShareRole,
         /// Auth-level role: owner (manage), writer, or reader. Default writer.
@@ -102,7 +120,10 @@ enum Cmd {
     /// Consume an invitation ticket: register the share locally, import
     /// its keyring, replay the auth log.
     ShareJoin {
-        /// Base64 ticket string from `share invite`.
+        /// Ticket from `share-invite`, or `-` to read it from standard
+        /// input (recommended). A ticket holds the share's keys, and on the
+        /// command line it is visible to other local users and lands in
+        /// shell history.
         ticket: String,
         /// Local folder where this peer's working copy lives.
         #[arg(long)]
@@ -136,13 +157,31 @@ async fn main() -> Result<()> {
     let direct_dir = cli.data_dir.clone();
 
     match cli.cmd {
-        Cmd::Serve { bt_port, no_dbus } => {
+        Cmd::Serve {
+            bt_port,
+            no_dbus,
+            relay_urls,
+            no_relay,
+        } => {
+            if bt_port.is_some() {
+                tracing::warn!("--bt-port is ignored: file transfer now runs over iroh");
+            }
             let data_dir = data_dir::resolve(direct_dir)?;
-            cmd_serve(data_dir, bt_port, !no_dbus).await
+            let relays = if no_relay {
+                Vec::new()
+            } else if relay_urls.is_empty() {
+                bootstrap::default_relay_urls()
+            } else {
+                relay_urls
+                    .iter()
+                    .map(|u| bootstrap::parse_relay_url(u))
+                    .collect::<Result<Vec<_>>>()?
+            };
+            cmd_serve(data_dir, !no_dbus, relays).await
         }
-        Cmd::ShareAdd { topic, path, role } => match direct_dir {
-            Some(dd) => cmd_share_add_direct(dd, topic, path, role),
-            None => cmd_share_add(topic, path, role).await,
+        Cmd::ShareAdd { name, path, role } => match direct_dir {
+            Some(dd) => cmd_share_add_direct(dd, name, path, role),
+            None => cmd_share_add(name, path, role).await,
         },
         Cmd::ShareList => match direct_dir {
             Some(dd) => cmd_share_list_direct(dd),
@@ -165,10 +204,13 @@ async fn main() -> Result<()> {
             Some(dd) => cmd_share_invite_direct(dd, id, invitee_pubkey, role, auth_role),
             None => cmd_share_invite(id, invitee_pubkey, role, auth_role).await,
         },
-        Cmd::ShareJoin { ticket, path } => match direct_dir {
-            Some(dd) => cmd_share_join_direct(dd, ticket, path),
-            None => cmd_share_join(ticket, path).await,
-        },
+        Cmd::ShareJoin { ticket, path } => {
+            let ticket = resolve_ticket_arg(ticket)?;
+            match direct_dir {
+                Some(dd) => cmd_share_join_direct(dd, ticket, path),
+                None => cmd_share_join(ticket, path).await,
+            }
+        }
         Cmd::SharePeers { id } => match direct_dir {
             Some(dd) => cmd_share_peers_direct(dd, id),
             None => cmd_share_peers(id).await,
@@ -188,19 +230,57 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn cmd_serve(data_dir: PathBuf, bt_port: u16, register_dbus: bool) -> Result<()> {
+/// Direct mode (`--data-dir` with a client command) edits the same files
+/// the daemon owns. Take the daemon's lock for the duration, so a running
+/// daemon's next save can't silently overwrite the change.
+fn lock_for_direct_write(data_dir: &std::path::Path) -> Result<std::fs::File> {
+    lock::acquire(&data_dir::lock_path(data_dir)).map_err(|_| {
+        anyhow!(
+            "a rust-peerdup daemon is running on {data_dir:?}; run this without --data-dir to go through it, or stop the daemon first"
+        )
+    })
+}
+
+/// `-` reads the ticket from stdin; anything else is the ticket itself,
+/// with a warning, since argv is readable by other users via /proc.
+fn resolve_ticket_arg(arg: String) -> Result<String> {
+    if arg == "-" {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .context("reading ticket from stdin")?;
+        let ticket = buf.trim().to_string();
+        if ticket.is_empty() {
+            return Err(anyhow!("no ticket on stdin"));
+        }
+        Ok(ticket)
+    } else {
+        eprintln!(
+            "warning: the ticket was passed on the command line, where other local users can see it; \
+             next time use `share-join - --path ...` and paste it on stdin"
+        );
+        Ok(arg)
+    }
+}
+
+async fn cmd_serve(
+    data_dir: PathBuf,
+    register_dbus: bool,
+    relays: Vec<p2panda_net::iroh_endpoint::RelayUrl>,
+) -> Result<()> {
     std::fs::create_dir_all(&data_dir)?;
     let lock_file = lock::acquire(&data_dir::lock_path(&data_dir))?;
     let identity = identity::load_or_create(&data_dir::identity_path(&data_dir))?;
     let configs = share::load_all(&data_dir)?;
-    let result = daemon::serve(data_dir, bt_port, identity, configs, register_dbus).await;
+    let result = daemon::serve(data_dir, identity, configs, register_dbus, relays).await;
     drop(lock_file);
     result
 }
 
 // ── D-Bus client paths (default) ─────────────────────────────────────────────
 
-async fn cmd_share_add(topic: String, path: PathBuf, role: ShareRole) -> Result<()> {
+async fn cmd_share_add(name: String, path: PathBuf, role: ShareRole) -> Result<()> {
     let path = if path.is_absolute() {
         path
     } else {
@@ -211,8 +291,8 @@ async fn cmd_share_add(topic: String, path: PathBuf, role: ShareRole) -> Result<
     }
     let client = client::DaemonClient::connect().await?;
     let role_str = role_to_str(role);
-    let share_id = client.share_add(&topic, &path, role_str).await?;
-    println!("Added share {share_id} ({topic})");
+    let share_id = client.share_add(&name, &path, role_str).await?;
+    println!("Added share {share_id} ({name})");
     Ok(())
 }
 
@@ -223,13 +303,13 @@ async fn cmd_share_list() -> Result<()> {
         println!("No shares configured");
         return Ok(());
     }
-    println!("{:<18} {:<8} {:<20} PATH", "ID", "ROLE", "TOPIC");
-    for (id, topic, path, role, _created_at) in shares {
+    println!("{:<18} {:<8} {:<20} PATH", "ID", "ROLE", "NAME");
+    for (id, name, path, role, _created_at) in shares {
         println!(
             "{:<18} {:<8} {:<20} {}",
             id,
             role,
-            truncate(&topic, 20),
+            truncate(&name, 20),
             path
         );
     }
@@ -240,10 +320,7 @@ async fn cmd_share_rotate_key(id: String) -> Result<()> {
     let client = client::DaemonClient::connect().await?;
     let new_epoch = client.share_rotate_key(&id).await?;
     println!("Rotated share {id}: new epoch is {new_epoch}");
-    println!(
-        "Distribute the updated keys.bin to other peers; without it they cannot read content \
-         encrypted under epoch {new_epoch}."
-    );
+    println!("The daemon sends the new key to the other members on the next announce tick.");
     Ok(())
 }
 
@@ -354,10 +431,11 @@ async fn cmd_share_remove(id: String) -> Result<()> {
 
 fn cmd_share_add_direct(
     data_dir: PathBuf,
-    topic: String,
+    name: String,
     path: PathBuf,
     role: ShareRole,
 ) -> Result<()> {
+    let _lock = lock_for_direct_write(&data_dir)?;
     let path = if path.is_absolute() {
         path
     } else {
@@ -366,19 +444,27 @@ fn cmd_share_add_direct(
     if matches!(role, ShareRole::Seed) && !path.exists() {
         return Err(anyhow!("seed path does not exist: {path:?}"));
     }
-    let config = ShareConfig::new(topic, path, role);
-    config.save(&data_dir)?;
+    let config = ShareConfig::create(name, path, role)?;
+    if share::load_all(&data_dir)?
+        .iter()
+        .any(|c| c.id == config.id)
+    {
+        return Err(anyhow!("share {} is already configured", config.id));
+    }
 
+    // Auth log first, share.json last: the daemon only starts shares that
+    // have both.
     let identity = identity::load_or_create(&data_dir::identity_path(&data_dir))?;
     let group_id = auth::group_id_for(&config.id);
-    let mut auth_state = auth::AuthState::empty();
+    let mut auth_state = auth::AuthState::empty_for(group_id);
     auth_state.create_group(&identity, group_id)?;
     auth::save(&data_dir, &config.id, &auth_state)?;
+    config.save(&data_dir)?;
 
-    println!("Added share {} ({})", config.id, config.topic);
+    println!("Added share {} ({})", config.id, config.name);
     println!(
         "Auth group bootstrapped with {} as owner",
-        identity.public_key().to_hex()
+        identity.verifying_key().to_hex()
     );
     Ok(())
 }
@@ -389,14 +475,14 @@ fn cmd_share_list_direct(data_dir: PathBuf) -> Result<()> {
         println!("No shares configured at {:?}", data_dir);
         return Ok(());
     }
-    println!("{:<18} {:<8} {:<20} PATH", "ID", "ROLE", "TOPIC");
+    println!("{:<18} {:<8} {:<20} PATH", "ID", "ROLE", "NAME");
     for c in configs {
         let role = format!("{:?}", c.role).to_lowercase();
         println!(
             "{:<18} {:<8} {:<20} {}",
             c.id,
             role,
-            truncate(&c.topic, 20),
+            truncate(&c.name, 20),
             c.root_path.display()
         );
     }
@@ -404,16 +490,38 @@ fn cmd_share_list_direct(data_dir: PathBuf) -> Result<()> {
 }
 
 fn cmd_share_rotate_key_direct(data_dir: PathBuf, id: String) -> Result<()> {
+    let _lock = lock_for_direct_write(&data_dir)?;
     let configs = share::load_all(&data_dir)?;
     if !configs.iter().any(|c| c.id == id) {
         return Err(anyhow!("share {id} not found"));
     }
-    let new_epoch = crypto::rotate_keyring(&data_dir, &id)?;
+    let identity = identity::load_or_create(&data_dir::identity_path(&data_dir))?;
+    let group_id = auth::group_id_for(&id);
+    let auth_state = auth::load(&data_dir, &id)?;
+    auth_state.require_owner(group_id, &identity)?;
+    let ring = crypto::load_or_create_keyring(&data_dir, &id)?;
+    epochs::check_mint(
+        ring.current_epoch(),
+        epochs::required(
+            auth_state.required_epoch(),
+            crypto::load_epoch_floor(&data_dir, &id),
+        ),
+    )?;
+    let me = auth::MemberId(*identity.verifying_key().as_bytes());
+    let mut others: Vec<auth::MemberId> = auth_state
+        .members(group_id)
+        .into_iter()
+        .map(|(m, _role)| m)
+        .filter(|m| *m != me)
+        .collect();
+    others.sort_by_key(|m| m.0);
+    let (new_epoch, _chunks) =
+        rotation::mint_and_queue(&data_dir, &id, &identity, group_id, &others)?;
     println!("Rotated share {id}: new epoch is {new_epoch}");
-    println!("(running daemon will not see this change until restart)");
     println!(
-        "Distribute the updated keys.bin to other peers; without it they cannot read content \
-         encrypted under epoch {new_epoch}."
+        "The new key is queued for {} other member{}; the daemon sends it when it starts.",
+        others.len(),
+        if others.len() == 1 { "" } else { "s" },
     );
     Ok(())
 }
@@ -424,7 +532,7 @@ fn cmd_share_peers_direct(data_dir: PathBuf, id: String) -> Result<()> {
         return Err(anyhow!("share {id} not found"));
     }
     let me = identity::load_or_create(&data_dir::identity_path(&data_dir))
-        .map(|k| k.public_key().to_hex())
+        .map(|k| k.verifying_key().to_hex())
         .ok();
     let state = share_state::load(&data_dir, &id)?;
     let Some(state) = state else {
@@ -457,7 +565,7 @@ fn cmd_share_members_direct(data_dir: PathBuf, id: String) -> Result<()> {
     }
     let group_id = auth::group_id_for(&id);
     let me = identity::load_or_create(&data_dir::identity_path(&data_dir))
-        .map(|k| auth::MemberId(*k.public_key().as_bytes()))
+        .map(|k| auth::MemberId(*k.verifying_key().as_bytes()))
         .ok();
     let mut members = auth_state.members(group_id);
     members.sort_by_key(|(m, _)| m.0);
@@ -470,6 +578,7 @@ fn cmd_share_members_direct(data_dir: PathBuf, id: String) -> Result<()> {
 }
 
 fn cmd_share_revoke_direct(data_dir: PathBuf, id: String, peer_pubkey_hex: String) -> Result<()> {
+    let _lock = lock_for_direct_write(&data_dir)?;
     let configs = share::load_all(&data_dir)?;
     if !configs.iter().any(|c| c.id == id) {
         return Err(anyhow!("share {id} not found"));
@@ -481,12 +590,22 @@ fn cmd_share_revoke_direct(data_dir: PathBuf, id: String, peer_pubkey_hex: Strin
     if auth_state.is_empty() {
         return Err(anyhow!("share {id} has no auth state on disk"));
     }
+    auth_state.require_owner(group_id, &identity)?;
     if !auth_state.is_member(group_id, target) {
         return Err(anyhow!(
             "{} is not a current member of share {id}",
             peer_pubkey_hex
         ));
     }
+    // The key minted below must satisfy the required epoch after this
+    // removal (see the daemon's handle_revoke).
+    epochs::check_mint(
+        crypto::load_or_create_keyring(&data_dir, &id)?.current_epoch(),
+        epochs::required(
+            auth_state.required_epoch() + 1,
+            crypto::load_epoch_floor(&data_dir, &id),
+        ),
+    )?;
     auth_state.remove_member(&identity, group_id, target)?;
     auth::save(&data_dir, &id, &auth_state)?;
 
@@ -498,16 +617,8 @@ fn cmd_share_revoke_direct(data_dir: PathBuf, id: String, peer_pubkey_hex: Strin
         .collect();
     remaining.sort_by_key(|m| m.0);
 
-    let new_epoch = crypto::rotate_keyring(&data_dir, &id)?;
-    let new_key = {
-        let ring = crypto::load_or_create_keyring(&data_dir, &id)?;
-        *ring
-            .key_for_epoch(new_epoch)
-            .ok_or_else(|| anyhow!("rotated keyring missing epoch {new_epoch}"))?
-    };
-
-    let rotation_msg = rotation::build_signed_rotation(&identity, new_epoch, &new_key, &remaining)?;
-    rotation::save_pending(&data_dir, &id, &rotation_msg)?;
+    let (new_epoch, _chunks) =
+        rotation::mint_and_queue(&data_dir, &id, &identity, group_id, &remaining)?;
 
     println!("Revoked {} from share {id}", peer_pubkey_hex);
     println!("Rotated keyring to epoch {new_epoch}.");
@@ -523,7 +634,7 @@ fn cmd_share_revoke_direct(data_dir: PathBuf, id: String, peer_pubkey_hex: Strin
 fn cmd_whoami_direct(data_dir: PathBuf) -> Result<()> {
     std::fs::create_dir_all(&data_dir)?;
     let identity = identity::load_or_create(&data_dir::identity_path(&data_dir))?;
-    println!("{}", identity.public_key().to_hex());
+    println!("{}", identity.verifying_key().to_hex());
     Ok(())
 }
 
@@ -534,6 +645,8 @@ fn cmd_share_invite_direct(
     role: ShareRole,
     auth_role: auth::AuthRole,
 ) -> Result<()> {
+    let _lock = lock_for_direct_write(&data_dir)?;
+    role.ensure_encrypted()?;
     let configs = share::load_all(&data_dir)?;
     let cfg = configs
         .iter()
@@ -550,6 +663,15 @@ fn cmd_share_invite_direct(
             "share {id} has no auth state on disk; can only invite from the creator's machine"
         ));
     }
+    auth_state.require_owner(group_id, &identity)?;
+    let ring = crypto::load_or_create_keyring(&data_dir, &id)?;
+    epochs::check_invite(
+        ring.current_epoch(),
+        epochs::required(
+            auth_state.required_epoch(),
+            crypto::load_epoch_floor(&data_dir, &id),
+        ),
+    )?;
     if auth_state.is_member(group_id, invitee) {
         return Err(anyhow!(
             "{} is already a member of share {id}",
@@ -559,15 +681,16 @@ fn cmd_share_invite_direct(
     auth_state.add_member(&identity, group_id, invitee, auth_role)?;
     auth::save(&data_dir, &id, &auth_state)?;
 
-    let ring = crypto::load_or_create_keyring(&data_dir, &id)?;
     let ticket = ticket::Ticket {
         version: ticket::TICKET_VERSION,
         share_id: cfg.id.clone(),
+        name: cfg.name.clone(),
         topic: cfg.topic.clone(),
         keys: ring.export_keys(),
         auth_log: auth_state.ops().to_vec(),
         invitee_pubkey: invitee.0,
         role,
+        inviter_addr: bootstrap::load_own_addr(&data_dir),
     };
     let encoded = ticket.encode()?;
     eprintln!("# Send this string to the joining peer over a secure channel");
@@ -579,23 +702,17 @@ fn cmd_share_invite_direct(
 }
 
 fn cmd_share_join_direct(data_dir: PathBuf, ticket_str: String, path: PathBuf) -> Result<()> {
+    let _lock = lock_for_direct_write(&data_dir)?;
+    // Everything in the ticket is checked before anything is written.
     let ticket = ticket::Ticket::decode(&ticket_str)?;
+    let identity = identity::load_or_create(&data_dir::identity_path(&data_dir))?;
+    let auth_state =
+        ticket.verified_auth_state(auth::MemberId(*identity.verifying_key().as_bytes()))?;
     let configs = share::load_all(&data_dir)?;
     if configs.iter().any(|c| c.id == ticket.share_id) {
         return Err(anyhow!(
             "share {} is already configured locally; remove it first if you want to re-join",
             ticket.share_id
-        ));
-    }
-
-    let identity = identity::load_or_create(&data_dir::identity_path(&data_dir))?;
-    let me = *identity.public_key().as_bytes();
-    if ticket.invitee_pubkey != me {
-        return Err(anyhow!(
-            "ticket was issued for a different public key (expected {}, this peer is {}); \
-             ask the inviter to re-run `share invite` with the correct key",
-            auth::MemberId(ticket.invitee_pubkey).to_hex(),
-            identity.public_key().to_hex()
         ));
     }
 
@@ -605,45 +722,19 @@ fn cmd_share_join_direct(data_dir: PathBuf, ticket_str: String, path: PathBuf) -
         std::env::current_dir()?.join(path)
     };
     std::fs::create_dir_all(&path)?;
-
-    let cfg = ShareConfig {
-        id: ticket.share_id.clone(),
-        topic: ticket.topic.clone(),
-        root_path: path,
-        role: ticket.role,
-        created_at: chrono::Utc::now(),
-    };
-    cfg.save(&data_dir)?;
-
-    crypto::install_keyring(&data_dir, &ticket.share_id, &ticket.keys)?;
-
-    let mut auth_state = auth::AuthState::empty();
-    for op in &ticket.auth_log {
-        auth_state.apply_remote(op.clone()).with_context(|| {
-            format!(
-                "applying auth log op while joining share {}",
-                ticket.share_id
-            )
-        })?;
-    }
-    let group_id = auth::group_id_for(&ticket.share_id);
-    if !auth_state.is_member(group_id, auth::MemberId(me)) {
-        return Err(anyhow!(
-            "ticket's auth log does not list us as a member; refusing to join"
-        ));
-    }
-    auth::save(&data_dir, &ticket.share_id, &auth_state)?;
+    let cfg = ticket::install_join(&data_dir, &ticket, &auth_state, path)?;
 
     println!(
         "Joined share {} ({}) at {}",
         cfg.id,
-        cfg.topic,
+        cfg.name,
         cfg.root_path.display()
     );
     Ok(())
 }
 
 fn cmd_share_remove_direct(data_dir: PathBuf, id: String) -> Result<()> {
+    let _lock = lock_for_direct_write(&data_dir)?;
     let configs = share::load_all(&data_dir)?;
     let root = configs
         .iter()
@@ -672,11 +763,13 @@ fn role_to_str(role: ShareRole) -> &'static str {
     }
 }
 
+/// At most `max` characters (not bytes: a name may be any UTF-8).
 fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
+    if s.chars().count() <= max {
         s.to_string()
     } else {
-        format!("{}…", &s[..max.saturating_sub(1)])
+        let head: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{head}…")
     }
 }
 
@@ -701,6 +794,19 @@ mod cli_tests {
                 panic!("non-ASCII {c:?} in help text:\n{text}");
             }
         }
+    }
+
+    #[test]
+    fn truncate_counts_characters_not_bytes() {
+        assert_eq!(super::truncate("photos", 20), "photos");
+        // Byte 19 is inside a two-byte character; slicing there panicked.
+        let name = "a".repeat(18) + "\u{e9}\u{e9}\u{e9}";
+        assert_eq!(
+            super::truncate(&name, 20),
+            "a".repeat(18) + "\u{e9}\u{2026}"
+        );
+        let long = "\u{e9}".repeat(30);
+        assert_eq!(super::truncate(&long, 20).chars().count(), 20);
     }
 
     #[test]
