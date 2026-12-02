@@ -48,6 +48,10 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+          # A test build for tests/e2e-idle.sh (test timing, below); the
+          # RPM is built without this feature.
+          cargo build --locked --features idle-test-hooks
+          cp target/debug/rust-peerdup /tmp/rust-peerdup-idle-hooks
 
       - name: Spec and Cargo.toml agree on the version
         run: |
@@ -90,6 +94,9 @@ jobs:
           tests/e2e-isolation.sh /usr/bin/rust-peerdup
           # A member leaves on its own; the Owner rotates the key.
           tests/e2e-leave.sh /usr/bin/rust-peerdup
+          # Idle members are removed by the Owner. Needs the test build:
+          # the installed binary has no test timing (checked below).
+          tests/e2e-idle.sh /tmp/rust-peerdup-idle-hooks
           # Linked against Fedora's SQLite, not a bundled copy.
           ldd /usr/bin/rust-peerdup | grep -q libsqlite3
           cd /
@@ -107,6 +114,14 @@ jobs:
           test "$(rust-peerdup --data-dir /tmp/peer share-list | grep -c ' ci ')" = 2
           test "$(stat -c %a /tmp/peer/shares/*/share.json | sort -u)" = 600
           rust-peerdup --data-dir /tmp/peer share-list
+          # The test-only idle timing isn't in the shipped binary.
+          mkdir -p /tmp/idle-share
+          if PEERDUP_TEST_IDLE_UNIT=seconds rust-peerdup --data-dir /tmp/idle share-add \
+              --name idle --path /tmp/idle-share --role sync --idle-timeout 45s; then
+            echo "the RPM accepts test-only idle units"; exit 1
+          fi
+          rust-peerdup --data-dir /tmp/idle share-add --name idle --path /tmp/idle-share \
+            --role sync --idle-timeout 30d | grep -q "Idle timeout: 30d"
           # The unencrypted roles are refused.
           if rust-peerdup --data-dir /tmp/peer share-add --name seed --path /tmp/share --role seed; then
             echo "seed role was accepted"; exit 1

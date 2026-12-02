@@ -261,7 +261,12 @@ mod tests {
         let timeout = 30 * 86_400;
         assert_eq!(limit_for(timeout, true, &t), timeout);
         assert_eq!(limit_for(timeout, false, &t), timeout + t.owner_grace);
-        let rows = [row(2, AuthRole::Reader, Some(NOW - 30 * DAY - 3600), None)];
+        let rows = [row(
+            2,
+            AuthRole::Reader,
+            Some(NOW - 30 * DAY - 3600),
+            Some(NOW - 90 * DAY),
+        )];
         assert_eq!(
             idle_members(&rows, id(1), limit_for(timeout, true, &t), NOW).len(),
             1
