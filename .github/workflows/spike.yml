@@ -32,7 +32,7 @@ jobs:
           dnf -y install git-core rpm-build cargo rust clippy rustfmt
           cargo-rpm-macros dnf-plugins-core dbus-daemon
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install build dependencies
         run: dnf -y builddep rust-peerdup.spec
@@ -83,7 +83,7 @@ jobs:
     needs: check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: rust-peerdup-fedora
