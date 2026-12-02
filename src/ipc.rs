@@ -63,9 +63,15 @@ impl Daemon1Iface {
     /// has registered).
     async fn share_list(&self) -> zbus::fdo::Result<Vec<(String, String, String, String, String)>> {
         let configs = share::load_all(&self.rt.data_dir).map_err(fdo_err)?;
-        let mut out = Vec::with_capacity(configs.len());
+        let tombstones = crate::tombstone::load_all(&self.rt.data_dir);
+        let mut out = Vec::with_capacity(configs.len() + tombstones.len());
         for c in configs {
+            if tombstones.iter().any(|(t, _)| t.share.id == c.id) {
+                continue;
+            }
+            // "broken": its auth.log doesn't replay, so it can't run.
             let role = match c.role {
+                _ if crate::daemon::share_problem(&self.rt.data_dir, &c).is_some() => "broken",
                 ShareRole::Seed => "seed",
                 ShareRole::Leech => "leech",
                 ShareRole::Sync => "sync",
@@ -78,6 +84,17 @@ impl Daemon1Iface {
                 c.created_at.to_rfc3339(),
             ));
         }
+        // Shares this node left, waiting for a member to confirm it.
+        for (t, _) in tombstones {
+            out.push((
+                t.share.id,
+                t.share.name,
+                t.share.root_path.display().to_string(),
+                "leaving".to_string(),
+                t.share.created_at.to_rfc3339(),
+            ));
+        }
+        out.sort();
         Ok(out)
     }
 
@@ -301,7 +318,25 @@ impl Daemon1Iface {
         Ok(new_epoch)
     }
 
-    /// Stop the share task and remove the share's directory + shadow.
+    /// Leave a share: the share task signs this node's own `Remove`,
+    /// replaces the share's state with a tombstone (the files in the share
+    /// root stay) and sends the `Remove` until a member confirms it. An
+    /// Owner's daemon rotates the key for the remaining members. Refused
+    /// for the only Owner.
+    async fn share_leave(&self, id: &str) -> zbus::fdo::Result<()> {
+        let tx = self.share_sender(id).await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(ShareCommand::Leave { reply: reply_tx })
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("share task no longer running".to_string()))?;
+        reply_rx
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("share task dropped reply".to_string()))?
+            .map_err(fdo_err)
+    }
+
+    /// Stop the share task and remove the share's directory + shadow. Local
+    /// only: the other members aren't told (see `share_leave`).
     async fn share_remove(&self, id: &str) -> zbus::fdo::Result<()> {
         // Look up the share root before tearing down state, so we can clean
         // the .peerdup shadow afterwards.
@@ -331,6 +366,13 @@ impl Daemon1Iface {
             }
         }
 
+        if crate::tombstone::exists(&self.rt.data_dir, id) {
+            crate::tombstone::remove(&self.rt.data_dir, id).map_err(fdo_err)?;
+            tracing::warn!(share_id = %id,
+                "dropped a share this node was leaving before a member confirmed it; \
+                 the other members still list this node");
+            return Ok(());
+        }
         share::remove(&self.rt.data_dir, id).map_err(fdo_err)?;
 
         if let Some(root) = root {

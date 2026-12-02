@@ -14,6 +14,11 @@
 //!    node stops being a member of every share, it is blocked *and* every
 //!    connection it has open is closed with code 403, so it loses gossip
 //!    and blob transfer at once instead of when the connection idles out.
+//!    The close (and a later refusal) names the shares the node was
+//!    removed from, and a node dropped from one share but still in
+//!    another has its connections closed once too, so it can reconnect:
+//!    that close is how a leaver learns its leave reached a member
+//!    (`removal_notices`, `daemon::tombstone_loop`).
 //! 2. **Blobs** (`serve_blob_events`, iroh-blobs' provider events in
 //!    intercept mode). A connection may carry requests for any share, so
 //!    each get request is checked on its own: node N may fetch hash H only
@@ -25,8 +30,8 @@
 
 use crate::auth::MemberId;
 use iroh::endpoint::{
-    AfterHandshakeOutcome, BeforeConnectOutcome, Connection, EndpointHooks, VarInt,
-    WeakConnectionHandle,
+    AfterHandshakeOutcome, BeforeConnectOutcome, Closed, Connection, ConnectionError,
+    EndpointHooks, VarInt, WeakConnectionHandle,
 };
 use iroh::EndpointAddr;
 use iroh_blobs::provider::events::{AbortReason, ProviderMessage};
@@ -43,7 +48,55 @@ pub const RECENT_VERSIONS: usize = 4;
 /// Application close code for connections cut on revocation; the same
 /// 403 p2panda-net's block list refuses new connections with.
 const REVOKED_CODE: u32 = 403;
-const REVOKED_REASON: &[u8] = b"membership revoked";
+
+/// Close reason when this node no longer lists the other one as a member
+/// of some shares (it was revoked, or it left): the prefix, then the share
+/// ids, comma-separated. Sent only to that node, about its own removal.
+const REMOVED_PREFIX: &[u8] = b"not a member of share ";
+
+/// Close reason when a share stops or is dropped here; says nothing about
+/// membership.
+const CLOSED_REASON: &[u8] = b"share closed here";
+
+/// Share ids named in one close reason; keeps it well inside a packet.
+const MAX_REASON_SHARES: usize = 32;
+
+/// The close reason telling a node it is no longer a member of `shares`.
+pub fn removed_reason<'a>(shares: impl IntoIterator<Item = &'a String>) -> Vec<u8> {
+    let ids: Vec<&str> = shares
+        .into_iter()
+        .take(MAX_REASON_SHARES)
+        .map(String::as_str)
+        .collect();
+    let mut out = REMOVED_PREFIX.to_vec();
+    out.extend_from_slice(ids.join(",").as_bytes());
+    out
+}
+
+/// The share ids in a `removed_reason`, or `None` for any other reason.
+pub fn parse_removed_reason(reason: &[u8]) -> Option<Vec<String>> {
+    let rest = reason.strip_prefix(REMOVED_PREFIX)?;
+    let text = std::str::from_utf8(rest).ok()?;
+    let ids: Vec<String> = text
+        .split(',')
+        .filter(|id| crate::share::validate_id(id).is_ok())
+        .map(str::to_string)
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// The shares a closed connection's other end says we were removed from:
+/// it closed with code 403 and a `removed_reason`.
+fn removal_notice(closed: &Closed) -> Option<Vec<String>> {
+    match &closed.reason {
+        ConnectionError::ApplicationClosed(app)
+            if app.error_code == VarInt::from_u32(REVOKED_CODE) =>
+        {
+            parse_removed_reason(&app.reason)
+        }
+        _ => None,
+    }
+}
 
 type NodeId = [u8; 32];
 
@@ -71,6 +124,9 @@ impl Access {
             hook: MembersOnly {
                 list: ConnectionBlockList::with_mode(BlockListMode::Restrictive),
                 live: Arc::new(Mutex::new(LiveConnections::default())),
+                departed: Arc::new(Mutex::new(BTreeMap::new())),
+                told: Arc::new(Mutex::new(HashSet::new())),
+                notices: tokio::sync::broadcast::channel(64).0,
             },
             me,
             state: Mutex::new(State::default()),
@@ -83,23 +139,62 @@ impl Access {
         self.hook.clone()
     }
 
-    /// Record `share_id`'s current members and update the allow list:
-    /// nodes that became members are allowed; nodes that are no longer a
-    /// member of any share are blocked and their live connections closed.
-    pub async fn set_members(&self, share_id: &str, members: impl IntoIterator<Item = MemberId>) {
+    /// Record `share_id`'s current members, and the nodes removed from it
+    /// that aren't members again (`AuthState::departed`), and update the
+    /// allow list: nodes that became members are allowed; nodes that are
+    /// no longer a member of any share are blocked and their live
+    /// connections closed. A node dropped from this share but still in
+    /// another has its connections closed too, once, with the same
+    /// reason, so it learns of it; it may reconnect.
+    pub async fn set_members(
+        &self,
+        share_id: &str,
+        members: impl IntoIterator<Item = MemberId>,
+        departed: &[MemberId],
+    ) {
         let new: BTreeSet<NodeId> = members
             .into_iter()
             .map(|m| m.0)
             .filter(|m| *m != self.me)
             .collect();
+        let departed: BTreeSet<NodeId> = departed
+            .iter()
+            .map(|m| m.0)
+            .filter(|m| *m != self.me && !new.contains(m))
+            .collect();
         let _serial = self.updates.lock().await;
-        let (before, after) = {
+        let (before, after, dropped) = {
             let mut st = lock(&self.state);
             let before = union(&st.members);
-            st.members.insert(share_id.to_string(), new);
-            (before, union(&st.members))
+            let previous = st
+                .members
+                .insert(share_id.to_string(), new.clone())
+                .unwrap_or_default();
+            let dropped: BTreeSet<NodeId> = previous.difference(&new).copied().collect();
+            (before, union(&st.members), dropped)
         };
-        self.apply(&before, &after).await;
+        self.hook.set_departed(share_id, &departed);
+        self.apply(&before, &after, Some(share_id)).await;
+        let reason = removed_reason([&share_id.to_string()]);
+        for node in dropped.intersection(&after) {
+            self.hook.mark_told(node, share_id);
+            let closed = self.hook.close_all(node, &reason);
+            tracing::info!(
+                node = %hex(*node),
+                share_id,
+                closed,
+                "removed from a share but still a member of another: closed its connections once so it hears of it"
+            );
+        }
+    }
+
+    /// Notices that the other end of a connection no longer lists this
+    /// node as a member of a share: `(that node, share id)`, from its
+    /// close reason (`removed_reason`). The connection is authenticated
+    /// (the node id is the member's key), so a leaver takes one from a
+    /// node it knew as a member as proof its leave arrived.
+    pub fn removal_notices(&self) -> tokio::sync::broadcast::Receiver<(MemberId, String)> {
+        self.hook.notices.subscribe()
     }
 
     /// Forget a share that stopped or was removed: its members (unless in
@@ -113,7 +208,14 @@ impl Access {
             st.blobs.remove(share_id);
             (before, union(&st.members))
         };
-        self.apply(&before, &after).await;
+        self.hook.set_departed(share_id, &BTreeSet::new());
+        self.apply(&before, &after, None).await;
+    }
+
+    /// Stop serving `share_id`'s blobs (a share being left keeps its gate
+    /// entry for its members, but none of its content is served).
+    pub fn drop_blobs(&self, share_id: &str) {
+        lock(&self.state).blobs.remove(share_id);
     }
 
     /// Make the blobs of a version of `share_id` (its manifest and every
@@ -127,7 +229,18 @@ impl Access {
             .record(hashes.into_iter().collect());
     }
 
-    async fn apply(&self, before: &BTreeSet<NodeId>, after: &BTreeSet<NodeId>) {
+    /// `share`: the share whose membership update this is (the close
+    /// reason names it), or `None` when a share stopped here.
+    async fn apply(
+        &self,
+        before: &BTreeSet<NodeId>,
+        after: &BTreeSet<NodeId>,
+        share: Option<&str>,
+    ) {
+        let reason = match share {
+            Some(id) => removed_reason([&id.to_string()]),
+            None => CLOSED_REASON.to_vec(),
+        };
         for added in after.difference(before) {
             if let Ok(node) = p2panda_core::VerifyingKey::from_bytes(added) {
                 self.hook.list.allow(node).await;
@@ -142,7 +255,10 @@ impl Access {
             // connection is either recorded in time to be closed here or
             // refused by the block list.
             self.hook.list.block(node).await;
-            let closed = self.hook.close_all(removed);
+            if let Some(id) = share {
+                self.hook.mark_told(removed, id);
+            }
+            let closed = self.hook.close_all(removed, &reason);
             tracing::info!(
                 node = %node.to_hex(),
                 closed,
@@ -318,8 +434,8 @@ pub fn decide_blob<'a>(
 /// What the connection records need from a connection.
 pub trait Live {
     fn is_closed(&self) -> bool;
-    /// Close it; `true` if it was still open.
-    fn close(&self) -> bool;
+    /// Close it with code 403 and `reason`; `true` if it was still open.
+    fn close(&self, reason: &[u8]) -> bool;
 }
 
 /// A connection as recorded by the hook: a weak handle, so the record
@@ -332,10 +448,10 @@ impl Live for Tracked {
         self.0.upgrade().is_none_or(|c| c.close_reason().is_some())
     }
 
-    fn close(&self) -> bool {
+    fn close(&self, reason: &[u8]) -> bool {
         match self.0.upgrade() {
             Some(c) if c.close_reason().is_none() => {
-                c.close(VarInt::from_u32(REVOKED_CODE), REVOKED_REASON);
+                c.close(VarInt::from_u32(REVOKED_CODE), reason);
                 true
             }
             _ => false,
@@ -377,12 +493,12 @@ impl<C: Live> LiveConnections<C> {
 
     /// Close every connection `node` has open and forget them; returns
     /// how many were open.
-    pub fn close_all(&mut self, node: &NodeId) -> usize {
+    pub fn close_all(&mut self, node: &NodeId, reason: &[u8]) -> usize {
         self.by_node
             .remove(node)
             .unwrap_or_default()
             .iter()
-            .filter(|c| c.close())
+            .filter(|c| c.close(reason))
             .count()
     }
 
@@ -398,11 +514,40 @@ impl<C: Live> LiveConnections<C> {
 pub struct MembersOnly {
     list: ConnectionBlockList,
     live: Arc<Mutex<LiveConnections<Tracked>>>,
+    /// Shares each node was removed from (and isn't a member of again).
+    departed: Arc<Mutex<BTreeMap<NodeId, BTreeSet<String>>>>,
+    /// `(node, share)` pairs already told of their removal this run.
+    told: Arc<Mutex<HashSet<(NodeId, String)>>>,
+    notices: tokio::sync::broadcast::Sender<(MemberId, String)>,
 }
 
 impl MembersOnly {
-    fn close_all(&self, node: &NodeId) -> usize {
-        lock(&self.live).close_all(node)
+    fn close_all(&self, node: &NodeId, reason: &[u8]) -> usize {
+        lock(&self.live).close_all(node, reason)
+    }
+
+    fn set_departed(&self, share_id: &str, nodes: &BTreeSet<NodeId>) {
+        let mut departed = lock(&self.departed);
+        for (node, shares) in departed.iter_mut() {
+            if !nodes.contains(node) {
+                shares.remove(share_id);
+            }
+        }
+        for node in nodes {
+            departed
+                .entry(*node)
+                .or_default()
+                .insert(share_id.to_string());
+        }
+        departed.retain(|_, shares| !shares.is_empty());
+    }
+
+    fn departed_shares(&self, node: &NodeId) -> BTreeSet<String> {
+        lock(&self.departed).get(node).cloned().unwrap_or_default()
+    }
+
+    fn mark_told(&self, node: &NodeId, share_id: &str) {
+        lock(&self.told).insert((*node, share_id.to_string()));
     }
 }
 
@@ -418,20 +563,51 @@ impl EndpointHooks for MembersOnly {
     async fn after_handshake(&self, conn: &Connection) -> AfterHandshakeOutcome {
         let node = *conn.remote_id().as_bytes();
         let weak = conn.weak_handle();
+        // Registered now, while the connection is alive, so it fires with
+        // the close reason even if the other end closes at once.
+        let closed = weak.closed();
         // Record before deciding (see `Access::apply`).
         lock(&self.live).insert(node, Tracked(weak.clone()));
         let outcome = EndpointHooks::after_handshake(&self.list, conn).await;
+        let departed = self.departed_shares(&node);
         if let AfterHandshakeOutcome::Reject { .. } = outcome {
-            // iroh closes it on our return; its record goes then.
-            return outcome;
+            // iroh closes it on our return; its record goes then. A node
+            // we removed from a share is told which one.
+            if departed.is_empty() {
+                return outcome;
+            }
+            return AfterHandshakeOutcome::Reject {
+                error_code: VarInt::from_u32(REVOKED_CODE),
+                reason: removed_reason(&departed),
+            };
         }
-        // Registered now, while the connection is alive, so it fires.
-        let closed = weak.closed();
         let live = self.live.clone();
+        let notices = self.notices.clone();
         tokio::spawn(async move {
-            closed.await;
+            let closed = closed.await;
             lock(&live).prune(&node);
+            for share in closed.as_ref().and_then(removal_notice).unwrap_or_default() {
+                // Nobody listening (no share is being left) is fine.
+                let _ = notices.send((MemberId(node), share));
+            }
         });
+        // Removed from a share but allowed for another: tell it once per
+        // run, by closing this connection; it reconnects.
+        let untold: BTreeSet<String> = {
+            let mut told = lock(&self.told);
+            departed
+                .into_iter()
+                .filter(|s| told.insert((node, s.clone())))
+                .collect()
+        };
+        if !untold.is_empty() {
+            let reason = removed_reason(&untold);
+            tokio::spawn(async move {
+                if let Some(c) = weak.upgrade() {
+                    c.close(VarInt::from_u32(REVOKED_CODE), &reason);
+                }
+            });
+        }
         outcome
     }
 }
@@ -454,22 +630,22 @@ mod tests {
 
         assert!(!access.allowed(stranger).await, "restrictive by default");
 
-        access.set_members("s1", [me, a, b]).await;
+        access.set_members("s1", [me, a, b], &[]).await;
         assert!(access.allowed(a).await);
         assert!(access.allowed(b).await);
         assert!(!access.allowed(stranger).await);
 
         // b is revoked from s1 but is still in s2: stays allowed.
-        access.set_members("s2", [me, b]).await;
-        access.set_members("s1", [me, a]).await;
+        access.set_members("s2", [me, b], &[]).await;
+        access.set_members("s1", [me, a], &[]).await;
         assert!(access.allowed(b).await);
 
         // Removed from s2 as well: blocked.
-        access.set_members("s2", [me]).await;
+        access.set_members("s2", [me], &[]).await;
         assert!(!access.allowed(b).await);
 
         // Re-invited: allowed again.
-        access.set_members("s2", [me, b]).await;
+        access.set_members("s2", [me, b], &[]).await;
         assert!(access.allowed(b).await);
 
         // The share stops: its members are blocked unless elsewhere.
@@ -494,7 +670,7 @@ mod tests {
         fn is_closed(&self) -> bool {
             self.closed()
         }
-        fn close(&self) -> bool {
+        fn close(&self, _reason: &[u8]) -> bool {
             !self.0.swap(true, Ordering::SeqCst)
         }
     }
@@ -509,11 +685,11 @@ mod tests {
         live.insert(b, b1.clone());
         assert_eq!(live.count(&a), 2);
 
-        assert_eq!(live.close_all(&a), 2);
+        assert_eq!(live.close_all(&a, b"x"), 2);
         assert!(a1.closed() && a2.closed());
         assert!(!b1.closed(), "another node's connection stays");
         assert_eq!(live.count(&a), 0, "records are dropped");
-        assert_eq!(live.close_all(&a), 0, "nothing left to close");
+        assert_eq!(live.close_all(&a, b"x"), 0, "nothing left to close");
         assert_eq!(live.count(&b), 1);
     }
 
@@ -524,19 +700,56 @@ mod tests {
         let (c1, c2) = (Fake::open(), Fake::open());
         live.insert(a, c1.clone());
         live.insert(a, c2.clone());
-        c1.close();
+        c1.close(b"x");
         live.prune(&a);
         assert_eq!(live.count(&a), 1);
         // Pruned on insert too.
-        c2.close();
+        c2.close(b"x");
         let c3 = Fake::open();
         live.insert(a, c3.clone());
         assert_eq!(live.count(&a), 1);
         // A connection that already closed doesn't count as closed by us.
-        c3.close();
-        assert_eq!(live.close_all(&a), 0);
+        c3.close(b"x");
+        assert_eq!(live.close_all(&a, b"x"), 0);
         live.prune(&a);
         assert!(live.by_node.is_empty(), "no empty entries left behind");
+    }
+
+    #[test]
+    fn removal_reasons_round_trip_and_nothing_else_parses() {
+        let ids = [
+            "0123456789abcdef".to_string(),
+            "fedcba9876543210".to_string(),
+        ];
+        let reason = removed_reason(&ids);
+        assert_eq!(parse_removed_reason(&reason), Some(ids.to_vec()));
+        assert_eq!(parse_removed_reason(CLOSED_REASON), None);
+        assert_eq!(parse_removed_reason(b"membership revoked"), None);
+        assert_eq!(parse_removed_reason(REMOVED_PREFIX), None, "no id");
+        let junk = [REMOVED_PREFIX, b"../x,not-hex".as_slice()].concat();
+        assert_eq!(parse_removed_reason(&junk), None);
+    }
+
+    #[tokio::test]
+    async fn departed_nodes_are_remembered_per_share() {
+        let me = member();
+        let access = Access::new(me.0);
+        let (a, b) = (member(), member());
+        access.set_members("0123456789abcdef", [me, a], &[b]).await;
+        access.set_members("fedcba9876543210", [me, b], &[]).await;
+        let shares = access.hook.departed_shares(&b.0);
+        assert_eq!(shares.into_iter().collect::<Vec<_>>(), ["0123456789abcdef"]);
+        // Re-added: no longer departed.
+        access
+            .set_members("0123456789abcdef", [me, a, b], &[])
+            .await;
+        assert!(access.hook.departed_shares(&b.0).is_empty());
+        access.set_members("0123456789abcdef", [me, a], &[b]).await;
+        access.remove_share("0123456789abcdef").await;
+        assert!(
+            access.hook.departed_shares(&b.0).is_empty(),
+            "share dropped here"
+        );
     }
 
     fn h(b: &[u8]) -> Hash {
@@ -646,10 +859,10 @@ mod tests {
         let me = member();
         let access = Access::new(me.0);
         let (a, b) = (member(), member());
-        access.set_members("x", [me, a, b]).await;
+        access.set_members("x", [me, a, b], &[]).await;
         access.record_version("x", [h(b"m"), h(b"f")]);
         assert_eq!(access.blob_verdict(&b.0, &h(b"f"), true), Ok("x".into()));
-        access.set_members("x", [me, a]).await;
+        access.set_members("x", [me, a], &[]).await;
         assert_eq!(
             access.blob_verdict(&b.0, &h(b"f"), true),
             Err(Refusal::NotAMember)

@@ -48,8 +48,8 @@ them do):
   only the revocation reaching the lagging member stops the direct path.
   Details in `INTEGRATION_NOTES.md`, "Old keys after revocation".
 - A peer revoked from one share that is still a member of another share
-  on the same daemon keeps its connection, and can keep hearing the first
-  share's gossip (announced hashes, clocks, membership changes) over it.
+  on the same daemon has its connection closed once and may reconnect,
+  and can keep hearing the first share's gossip (announced hashes, clocks, membership changes) over it.
   It can't fetch that share's files or decrypt anything new
   (`INTEGRATION_NOTES.md`, "Members-only connections").
 - Shares made before random topics (ticket v4) keep a gossip topic
@@ -58,5 +58,17 @@ them do):
 - Two Owners revoking or rotating at the same moment can leave the share
   unable to publish until one of them runs `share-rotate-key` (it fails
   closed; see "Old keys after revocation").
+- Leaving a share (`share-leave`) is not a revocation of trust. The
+  leaver keeps everything it had up to its leave, including every key up
+  to the epoch current then, and can read anything encrypted under those
+  keys that it gets hold of. An Owner's daemon rotates the key after the
+  leave, so content added later is under a key the leaver doesn't get;
+  until that key arrives the other members publish nothing new. Revoke a
+  member you no longer trust (`share-revoke`). The only Owner can't
+  leave, but two Owners leaving at the same moment can leave a share with
+  no Owner, which can then never rotate or publish again
+  (`INTEGRATION_NOTES.md`, "Members leave on their own"). Until a member
+  confirms the leave, the leaver keeps a small tombstone with the share's
+  topic secret and its signed removal (0600, in its data directory).
 
 The threat model is in `INTEGRATION_NOTES.md` ("Threat model: wire-only").
