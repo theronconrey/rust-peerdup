@@ -44,7 +44,8 @@ writing:
 | 5c. `p2panda-auth` group CRDT integration | ✅ Done |
 | 5d. Auto key rotation on revocation | ✅ Done; new versions under pre-revocation keys are refused and the current version is re-encrypted |
 | 5e. 4-peer revocation e2e test | ✅ Done |
-| Members leave on their own (`share-leave`, an Owner rotates the key) | ⚠️ In review (PR #18): `tests/e2e-leave.sh` |
+| Members leave on their own (`share-leave`, an Owner rotates the key) | ✅ Done: `tests/e2e-leave.sh` |
+| Idle-member timeout (`--idle-timeout`, `share-set`, `share-prune`) | ⚠️ In review (PR #27): `tests/e2e-idle.sh` |
 | Write permission enforced on sync announces (readers, revoked members) | ✅ Done (signed announces) |
 | 7. D-Bus IPC surface | ⚠️ Partial: CLI talks to the daemon over `org.peerdup.Daemon1`; no signals yet |
 | 6a. Transport: iroh-blobs over iroh | ✅ Done (spike checks open) |
@@ -177,6 +178,22 @@ remaining members a new key, so the leaver can't read what is added
 later. Leaving is not a revocation: the leaver keeps what it had.
 `share-remove` only drops a share locally, without telling anyone.
 
+A share can have an idle timeout (off by default; at least 7 days).
+Members that nobody has seen for longer are removed by an Owner's
+daemon, which rotates the key once for all of them; Owners are never
+removed this way. Being offline that long counts as leaving.
+
+```bash
+rust-peerdup share-add --name photos --path ~/Photos --role sync --idle-timeout 90d
+rust-peerdup share-set <share-id> --idle-timeout 30d     # or "off"; Owners only
+rust-peerdup share-members <share-id>                    # shows the timeout and LAST_SEEN
+rust-peerdup share-prune <share-id> --idle 60d           # lists, asks, removes in one batch
+```
+
+Durations are a number and `d`, `w`, `m` (30 days) or `y`. Invites carry
+the timeout, and `share-join` prints it. What last-seen times reveal, and
+what a member can and can't do with them, is in `SECURITY.md`.
+
 ## D-Bus IPC
 
 Since Phase 7, the daemon exposes its API on the user session bus as
@@ -241,14 +258,18 @@ uninstall.sh                        remove binary + unit + activation (keeps dat
 
 Tests are in-module (`#[cfg(test)] mod tests`); run with `cargo test`.
 
-End-to-end tests, each a script that starts real daemons (CI runs all
-five against the binary from the RPM):
+End-to-end tests, each a script that starts real daemons (CI runs them
+against the binary from the RPM, except `e2e-idle.sh`, which needs a test
+build: `cargo build --features idle-test-hooks`; with
+`PEERDUP_TEST_IDLE_UNIT=seconds` its idle timeouts run in seconds. The
+feature is never in the RPM, and CI checks the RPM's binary refuses it):
 
 ```bash
 tests/e2e-sync.sh      target/debug/rust-peerdup   # two peers, one network
 tests/e2e-revoke.sh    target/debug/rust-peerdup   # owner, writers, reader; revoke; old keys
 tests/e2e-isolation.sh target/debug/rust-peerdup   # two shares; live revoke over D-Bus (needs dbus-daemon)
 tests/e2e-leave.sh     target/debug/rust-peerdup   # a member leaves; the owner rotates the key
+tests/e2e-idle.sh      /path/to/test-build         # idle member removed (needs --features idle-test-hooks)
 tests/e2e-xnet.sh      target/debug/rust-peerdup   # two isolated networks (docker)
 ```
 
