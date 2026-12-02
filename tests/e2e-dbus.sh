@@ -142,13 +142,14 @@ if ! pgrep -f "rust-peerdup.*${DATA_DIR}" >/dev/null 2>&1; then
 fi
 ok "daemon process is alive"
 
-# ── 3. Introspection: all 10 methods present ────────────────────────────────
+# ── 3. Introspection: the methods are present ────────────────────────────────
 
 INTROSPECT=$(busctl --user introspect "${DBUS_NAME}" /org/peerdup/Daemon1 2>&1) \
     || fail "introspect failed: $INTROSPECT"
 
 for method in Whoami ShareList ShareAdd ShareJoin ShareInvite ShareRevoke \
-              ShareMembers SharePeers ShareRotateKey ShareRemove; do
+              ShareMembers SharePeers ShareRotateKey ShareRemove \
+              ShareSet ShareIdleTimeout ShareActivity SharePrune; do
     if ! echo "$INTROSPECT" | grep -q "\.${method} "; then
         if ! echo "$INTROSPECT" | grep -q " ${method} "; then
             echo "$INTROSPECT" >&2
@@ -156,7 +157,7 @@ for method in Whoami ShareList ShareAdd ShareJoin ShareInvite ShareRevoke \
         fi
     fi
 done
-ok "all 10 methods present in introspection"
+ok "all methods present in introspection"
 
 # ── 4. share-add + share-list round-trip ─────────────────────────────────────
 

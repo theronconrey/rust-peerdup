@@ -318,6 +318,78 @@ impl Daemon1Iface {
         Ok(new_epoch)
     }
 
+    /// Set a share's idle timeout in seconds; 0 turns it off. Owners
+    /// only. The share task signs a new settings record and sends it to
+    /// the members on its next announce tick.
+    async fn share_set(&self, id: &str, idle_timeout_secs: u64) -> zbus::fdo::Result<()> {
+        let secs = (idle_timeout_secs > 0).then_some(idle_timeout_secs);
+        let tx = self.share_sender(id).await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(ShareCommand::SetIdleTimeout {
+            secs,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| zbus::fdo::Error::Failed("share task no longer running".to_string()))?;
+        reply_rx
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("share task dropped reply".to_string()))?
+            .map_err(fdo_err)
+    }
+
+    /// A share's idle timeout in seconds, 0 if off. Read from disk.
+    async fn share_idle_timeout(&self, id: &str) -> zbus::fdo::Result<u64> {
+        share::validate_id(id).map_err(fdo_err)?;
+        let s = crate::settings::load(&self.rt.data_dir, id).map_err(fdo_err)?;
+        Ok(s.and_then(|s| s.idle_timeout_secs).unwrap_or(0))
+    }
+
+    /// Every member of a share: `(hex_pubkey, role, last_seen, added)`,
+    /// the times in Unix seconds or -1 when unknown. `last_seen` merges
+    /// every member's view; `added` is when this node first knew it.
+    async fn share_activity(&self, id: &str) -> zbus::fdo::Result<Vec<crate::idle::WireRow>> {
+        let tx = self.share_sender(id).await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(ShareCommand::Activity { reply: reply_tx })
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("share task no longer running".to_string()))?;
+        let rows = reply_rx
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("share task dropped reply".to_string()))?
+            .map_err(fdo_err)?;
+        Ok(rows.iter().map(crate::idle::to_wire).collect())
+    }
+
+    /// Remove `members` (hex) from a share in one batch, with one key
+    /// rotation pass, if each is still idle for longer than `idle_secs`.
+    /// Owners only. Returns the new epoch.
+    async fn share_prune(
+        &self,
+        id: &str,
+        idle_secs: u64,
+        members: Vec<String>,
+    ) -> zbus::fdo::Result<u64> {
+        let members = members
+            .iter()
+            .map(|m| MemberId::from_hex(m))
+            .collect::<anyhow::Result<Vec<_>>>()
+            .context("parsing member public keys")
+            .map_err(fdo_err)?;
+        let tx = self.share_sender(id).await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(ShareCommand::Prune {
+            idle: idle_secs,
+            members,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| zbus::fdo::Error::Failed("share task no longer running".to_string()))?;
+        reply_rx
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("share task dropped reply".to_string()))?
+            .map_err(fdo_err)
+    }
+
     /// Leave a share: the share task signs this node's own `Remove`,
     /// replaces the share's state with a tombstone (the files in the share
     /// root stay) and sends the `Remove` until a member confirms it. An

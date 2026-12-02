@@ -61,6 +61,7 @@ jobs:
         run: |
           cargo fmt --check
           cargo clippy --locked --all-targets --message-format=short -- -D warnings
+          cargo clippy --locked --all-targets --features idle-test-hooks --message-format=short -- -D warnings
           cargo test --locked
 
       - name: Two daemons sync a share (e2e)
@@ -70,6 +71,12 @@ jobs:
           tests/e2e-revoke.sh target/debug/rust-peerdup
           tests/e2e-isolation.sh target/debug/rust-peerdup
           tests/e2e-leave.sh target/debug/rust-peerdup
+          # The idle timeout on test timing needs the test-only feature,
+          # which the RPM never has. The artifact below stays the plain build.
+          cargo build --locked --features idle-test-hooks
+          cp target/debug/rust-peerdup /tmp/rust-peerdup-idle-hooks
+          cargo build --locked
+          tests/e2e-idle.sh /tmp/rust-peerdup-idle-hooks
 
       - uses: actions/upload-artifact@v7
         with:

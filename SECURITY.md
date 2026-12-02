@@ -71,4 +71,18 @@ them do):
   confirms the leave, the leaver keeps a small tombstone with the share's
   topic secret and its signed removal (0600, in its data directory).
 
+- With an idle timeout (`share-set --idle-timeout`), being offline for
+  longer than the timeout counts as leaving: an Owner's daemon removes
+  the member and rotates the key, and the member has to be invited again.
+  Owners are never removed this way. Last-seen times are shared with
+  every member of the share (rounded down to the hour), so members learn
+  roughly when each other member was last online; the share's members
+  could see much of that from gossip already. Any member can keep
+  another member from looking idle (it can claim it saw it up to now),
+  and colluding members can keep someone in a share indefinitely; that is
+  accepted. No member can make another look idle: views only ever move
+  a time later, never past the receiver's clock. An Owner whose clock or
+  view is wrong can remove members early; Owners are trusted
+  (`INTEGRATION_NOTES.md`, "Idle members").
+
 The threat model is in `INTEGRATION_NOTES.md` ("Threat model: wire-only").

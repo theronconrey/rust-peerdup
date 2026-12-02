@@ -87,13 +87,6 @@ impl DaemonClient {
             .map_err(map_call_err)
     }
 
-    pub async fn share_members(&self, id: &str) -> Result<Vec<(String, String)>> {
-        self.proxy
-            .call("ShareMembers", &(id,))
-            .await
-            .map_err(map_call_err)
-    }
-
     pub async fn share_peers(&self, id: &str) -> Result<Vec<(String, u64)>> {
         self.proxy
             .call("SharePeers", &(id,))
@@ -104,6 +97,34 @@ impl DaemonClient {
     pub async fn share_rotate_key(&self, id: &str) -> Result<u64> {
         self.proxy
             .call("ShareRotateKey", &(id,))
+            .await
+            .map_err(map_call_err)
+    }
+
+    pub async fn share_set(&self, id: &str, idle_timeout_secs: u64) -> Result<()> {
+        self.proxy
+            .call("ShareSet", &(id, idle_timeout_secs))
+            .await
+            .map_err(map_call_err)
+    }
+
+    pub async fn share_idle_timeout(&self, id: &str) -> Result<u64> {
+        self.proxy
+            .call("ShareIdleTimeout", &(id,))
+            .await
+            .map_err(map_call_err)
+    }
+
+    pub async fn share_activity(&self, id: &str) -> Result<Vec<crate::idle::WireRow>> {
+        self.proxy
+            .call("ShareActivity", &(id,))
+            .await
+            .map_err(map_call_err)
+    }
+
+    pub async fn share_prune(&self, id: &str, idle_secs: u64, members: Vec<String>) -> Result<u64> {
+        self.proxy
+            .call("SharePrune", &(id, idle_secs, members))
             .await
             .map_err(map_call_err)
     }

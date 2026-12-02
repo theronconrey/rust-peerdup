@@ -321,7 +321,8 @@ Now (`src/wire.rs`):
   (`wire::MAX_GOSSIP_MESSAGE`). **Every peer on a topic must use the same
   limit**: a peer with a smaller one can't receive the larger messages.
   There is no release yet, so no mixed versions to support.
-- Every message is `bincode((v = 4, nonce, ShareMsg))`, standard config,
+- Every message is `bincode((v = 4, nonce, ShareMsg))` (v5 since the
+  idle timeout, same envelope; see "Idle members"), standard config,
   decoded with `with_limit::<{ 64 * 1024 }>()`. `ShareMsg` is externally
   tagged (bincode can't decode serde's internally tagged enums). The
   first byte is the version: a v4 peer drops anything else, including the
@@ -1477,3 +1478,138 @@ it, rotates and confirms it); a Writer's edits reach the Owner under each
 new epoch; the leavers keep their files and get nothing new; the only
 Owner's leave is refused; a share with a damaged `auth.log` is listed as
 broken while the daemon serves the other.
+
+## Idle members
+
+A share can carry an idle timeout (`share-add --idle-timeout`,
+`share-set <id> --idle-timeout <dur|off>`; off by default, at least 7
+days; `30d`, `12w`, `6m` = 180 days, `1y`). Members no one has seen for
+longer are removed by an Owner's daemon and the key rotates.
+`share-prune <id> --idle <dur> [--yes]` does the same by hand, with or
+without a timeout. Files: `src/lastseen.rs`, `src/settings.rs`,
+`src/idle.rs`; the share loop wires them up (`daemon::sync_loop`).
+
+**Last seen.** A node records, per share and per member, the last time it
+saw that member's signed activity:
+- a presence message (`ShareMsg::Presence`), sent by every member,
+  Readers included, every minute: signed by the sender over
+  `("peerdup-presence-v1", group id, sender, sent_at, view)`. It counts at
+  its signed `sent_at`, so replaying an old one gains nothing. A send
+  time more than `announce::MAX_CLOCK_SKEW_MINUTES` ahead is refused, as
+  for announces;
+- a valid signed announce, at the announced version's timestamp (not the
+  receipt time: anyone on the topic can replay an announce, and its
+  nonce is outside the signature);
+- an auth op the member authored, when first applied here (the log is
+  re-sent every tick, so later copies don't count);
+- an open connection the members-only gate let in
+  (`Access::connected`, checked every announce tick).
+
+**Why presence and not announces.** The plan had announces carry the
+views. Readers never announce, a node announces only when it has a
+version, and an announce's timestamp is its version's, so a Reader (or an
+idle Writer) would never prove it is online. A separate signed message
+covers every role, and announces stay as they were.
+
+**Views.** Each presence carries the sender's whole view (at most 1,024
+entries, newest first, about 42 KiB), each time rounded down to the hour
+(`Timing::view_granularity`). A receiver accepts it only if the signature
+verifies and the sender is a current member in its own auth state, keeps
+only entries about current members, and merges by taking the later time,
+clamped to its own clock. So:
+- one member can make another look *more* recently seen, up to now, and
+  colluding members can keep someone in indefinitely: accepted
+  (SECURITY.md). No member can make another look idle or force a
+  removal: nothing moves a time back;
+- a removed viewer's earlier contributions stay, but they were clamped to
+  the time they arrived, so they stop counting once the timeout passes;
+- times of anyone who stops being a member are dropped
+  (`LastSeen::sync_members`).
+
+`last_seen.json` (in the share dir, 0600, written atomically at most once
+a minute) holds the times, the time this node first knew each member
+(`added`), and a heartbeat (the last save): how long the node was away.
+
+**The settings record** (`settings::SignedSettings`): `(counter, author,
+idle_timeout_secs)`, signed by an Owner over `("peerdup-share-settings-v1",
+group id, ...)`. Last writer wins by `(counter, author)`; `share-set` uses
+the held counter + 1. A record is accepted only if it verifies and its
+author is a current Owner in the receiver's auth state at receipt (the
+same receive-vantage looseness as rotations). A held record whose author
+is no longer an Owner stays in force where it was accepted, but anyone
+who hasn't accepted it would refuse it, so any current Owner's record
+replaces it, and the designated Owner (and any inviting Owner) signs the
+same value again with the next counter. Every member re-sends the record
+it holds each tick (`ShareMsg::Settings`); it lives in `settings.bin`.
+
+**Tickets stay v4.** The record rides after the v4 body as an optional
+`Extras` trailer: bincode's `decode_from_slice` stops at the end of the
+body, and v4 builds ignored the bytes read count, so an older build still
+joins (without the setting), and a ticket without a record is byte-for-
+byte a v4 ticket. A joiner checks the record against the ticket's
+verified auth log (an Owner's, for this share) and refuses the join if it
+fails, before writing anything; `share-join` prints the timeout.
+
+**Enforcement** (`idle::may_enforce`, `daemon::idle_due`), checked hourly:
+- only Owners; the designated Owner (`AuthState::designated_owner`, the
+  lowest `MemberId`, as for leaves) acts at the timeout, any other Owner
+  only a day later (`Timing::owner_grace`), when the designated one would
+  long since have acted if it were online;
+- Owners are never removed this way, nor the node itself;
+- a member is idle when `now - max(last seen, added)` exceeds the limit;
+  a member never seen counts from when this node first knew it (the
+  first apply of its `Add`, or the upgrade to this version for members
+  added before it);
+- nothing for 5 minutes after the share loop starts (`Timing::warmup`:
+  several presence rounds from everyone online);
+- after an absence longer than the timeout (heartbeat), nothing until a
+  presence from another current member has arrived in this run, or the
+  node has itself been up a whole timeout. An Owner back from a long trip
+  doesn't purge everyone from its own stale times. If every member was
+  away together, the first fresh view is equally stale and members who
+  were away longest go: being offline that long counts as leaving;
+- nothing while the keyring is behind the required epoch or a rotation
+  for a later epoch is buffered (a leave's or another Owner's
+  revocation's key is on its way).
+
+**One batch** (`daemon::remove_members`, shared with `share-prune` in the
+daemon and in direct mode): one signed `Remove` per member, then the key
+epochs the removals need, minted only after every `Remove` is applied, so
+every new key goes to the remaining members only. That is one rotation
+pass, but n epochs for n members: `required_epoch` is `1 + removals`
+("Old keys after revocation"), and a single epoch for several removals
+would leave the share below it for good. Changing that needs rotations
+that name the removals they cover (`SignedRotation` v3, deferred). The
+mint check (`epochs::check_mint` with `current + n - 1` against the
+required epoch after n removals) runs before anything is signed. The
+removals are revocations, not leaves, so `auto_rotation` never fills
+them, and the remover has no gap left anyway. Each removal is logged at
+info with the member and its last-seen time.
+
+**Double rotation.** Two Owners removing the same member in the same
+window both count (each `Remove` is in effect), mint the same epoch, and
+fork it; the share fails closed as for two concurrent revocations until
+`share-rotate-key`. The day of grace makes that need the designated Owner
+to be offline for a day and back at the exact moment another Owner acts.
+
+**Wire v5.** `Presence` and `Settings` are new `ShareMsg` variants, and
+the envelope version is 5. A v5 node drops v4 messages as v4 dropped v3,
+but now logs once per share run that a member runs another wire version
+(`wire::foreign_version`): peers on different versions can't sync at all.
+A v4 node drops v5 messages at debug level; that can't be changed after
+the fact. In a mixed share an old member that stays connected keeps
+being seen through its gate connection, so it isn't removed while it is
+online; one that only talks to old peers is not seen and is removed
+after the timeout.
+
+**Test timing.** `PEERDUP_TEST_IDLE_UNIT=seconds` is read only in a build
+with the `idle-test-hooks` feature (`settings::timing`; never the RPM,
+whose `%cargo_build` uses default features, and `fedora.yml` checks the
+installed binary refuses `45s`). It allows `s` durations and sets the
+minimum to 20 s, the warm-up to 15 s, the check to every 2 s, the
+presence and save intervals to 10 s and 5 s, the grace to 30 s and the
+view granularity to 1 s. `tests/e2e-idle.sh` runs on it: an Owner, a
+Writer and a Reader; the joiners see the timeout; the Writer's
+`share-set` is refused and the Owner's reaches it; the Reader goes
+offline and is removed with one rotation; the Writer stays and syncs
+under the new key.

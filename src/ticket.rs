@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 use crate::auth::{group_id_for, AuthState, MemberId, SignedOp};
 use crate::crypto::KEY_LEN;
+use crate::settings::SignedSettings;
 use crate::share::{ShareConfig, ShareRole, ShareTopic};
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -58,12 +59,35 @@ pub struct Ticket {
     /// when its daemon has run, so the joiner can reach it on another
     /// network. Kept as the share's bootstrap peer (`bootstrap.rs`).
     pub inviter_addr: Option<p2panda_net::iroh_endpoint::EndpointAddr>,
+    /// The share's settings (the idle timeout), signed by an Owner, so the
+    /// joiner sees them before joining. Not in the v4 body: it travels in
+    /// `Extras` after it (see there), so tickets stay v4.
+    #[serde(skip)]
+    pub settings: Option<SignedSettings>,
+}
+
+/// Optional fields after a v4 ticket's body, added without a version
+/// bump. A build that doesn't know them reads the body and stops
+/// (bincode's `decode_from_slice` doesn't require the whole input), so it
+/// still joins, without them; a ticket without them is a plain v4 ticket.
+#[derive(Serialize, Deserialize, Default)]
+struct Extras {
+    settings: Option<SignedSettings>,
 }
 
 impl Ticket {
     pub fn encode(&self) -> Result<String> {
-        let bytes = bincode::serde::encode_to_vec(self, bincode::config::standard())
+        let mut bytes = bincode::serde::encode_to_vec(self, bincode::config::standard())
             .context("encoding ticket")?;
+        if self.settings.is_some() {
+            let extras = Extras {
+                settings: self.settings.clone(),
+            };
+            bytes.extend(
+                bincode::serde::encode_to_vec(&extras, bincode::config::standard())
+                    .context("encoding ticket extras")?,
+            );
+        }
         Ok(URL_SAFE_NO_PAD.encode(&bytes))
     }
 
@@ -76,11 +100,19 @@ impl Ticket {
         let bytes = URL_SAFE_NO_PAD
             .decode(s)
             .context("ticket is not valid base64")?;
-        let (ticket, _read): (Ticket, _) = bincode::serde::decode_from_slice(
+        let (mut ticket, read): (Ticket, _) = bincode::serde::decode_from_slice(
             &bytes,
             bincode::config::standard().with_limit::<MAX_TICKET_BYTES>(),
         )
         .context("ticket payload is malformed")?;
+        if read < bytes.len() {
+            let (extras, _): (Extras, _) = bincode::serde::decode_from_slice(
+                &bytes[read..],
+                bincode::config::standard().with_limit::<MAX_TICKET_BYTES>(),
+            )
+            .context("ticket's optional fields are malformed")?;
+            ticket.settings = extras.settings;
+        }
         if ticket.version != TICKET_VERSION {
             return Err(anyhow!(
                 "unsupported ticket version: {} (this build expects v{TICKET_VERSION})",
@@ -139,6 +171,18 @@ impl Ticket {
         }
         Ok(state)
     }
+
+    /// The ticket's share settings, checked against the ticket's verified
+    /// auth state: signed for this share by a current Owner. An error
+    /// refuses the join.
+    pub fn verified_settings(&self, auth_state: &AuthState) -> Result<Option<SignedSettings>> {
+        let Some(s) = &self.settings else {
+            return Ok(None);
+        };
+        crate::settings::accept(None, s, auth_state, group_id_for(&self.share_id))
+            .context("the ticket's share settings")?;
+        Ok(Some(s.clone()))
+    }
 }
 
 /// Write a joined share to disk, after `Ticket::verified_auth_state`
@@ -154,6 +198,7 @@ pub fn install_join(
     root_path: std::path::PathBuf,
 ) -> Result<ShareConfig> {
     crate::share::validate_id(&ticket.share_id)?;
+    let settings = ticket.verified_settings(auth_state)?;
     let dir = crate::data_dir::shares_dir(data_dir).join(&ticket.share_id);
     if dir.join("share.json").exists() {
         return Err(anyhow!(
@@ -176,6 +221,9 @@ pub fn install_join(
     let written = (|| -> Result<()> {
         crate::crypto::install_keyring(data_dir, &ticket.share_id, &ticket.keys)?;
         crate::auth::save(data_dir, &ticket.share_id, auth_state)?;
+        if let Some(s) = &settings {
+            crate::settings::save(data_dir, &ticket.share_id, s)?;
+        }
         if let Some(addr) = &ticket.inviter_addr {
             crate::bootstrap::save_share_bootstrap(data_dir, &ticket.share_id, addr)?;
         }
@@ -233,6 +281,7 @@ mod tests {
             invitee_pubkey: *bob.verifying_key().as_bytes(),
             role: ShareRole::Sync,
             inviter_addr: None,
+            settings: None,
         };
         let s = t.encode().unwrap();
         let back = Ticket::decode(&s).unwrap();
@@ -260,11 +309,48 @@ mod tests {
             invitee_pubkey: *invitee.verifying_key().as_bytes(),
             role: ShareRole::Sync,
             inviter_addr: None,
+            settings: None,
         }
     }
 
     fn me(k: &SigningKey) -> MemberId {
         MemberId(*k.verifying_key().as_bytes())
+    }
+
+    #[test]
+    fn settings_ride_after_the_v4_body() {
+        use crate::settings::{SignedSettings, DAY};
+        let (alice, bob, log) = make_log();
+        let group = group_id_for(&demo().share_id());
+        let mut t = ticket_with(log, &bob);
+        let plain = t.encode().unwrap();
+        t.settings = Some(SignedSettings::sign(&alice, group, 2, Some(30 * DAY)));
+        let with = t.encode().unwrap();
+        // Without settings, the bytes are a plain v4 ticket.
+        assert!(Ticket::decode(&plain).unwrap().settings.is_none());
+        let back = Ticket::decode(&with).unwrap();
+        assert_eq!(back.settings, t.settings);
+        let state = back.verified_auth_state(me(&bob)).unwrap();
+        assert_eq!(back.verified_settings(&state).unwrap(), t.settings);
+
+        // A build that doesn't know the extras reads the body and stops.
+        let raw = URL_SAFE_NO_PAD.decode(&with).unwrap();
+        let (old, read): (Ticket, _) =
+            bincode::serde::decode_from_slice(&raw, bincode::config::standard()).unwrap();
+        assert!(read < raw.len());
+        assert_eq!(old.share_id, t.share_id);
+        assert_eq!(old.keys, t.keys);
+
+        // Settings signed by a non-Owner (here Bob, a Writer) refuse the join.
+        t.settings = Some(SignedSettings::sign(&bob, group, 3, None));
+        let back = Ticket::decode(&t.encode().unwrap()).unwrap();
+        let state = back.verified_auth_state(me(&bob)).unwrap();
+        assert!(back.verified_settings(&state).is_err());
+
+        // Garbage after the body is refused.
+        let mut junk = URL_SAFE_NO_PAD.decode(&plain).unwrap();
+        junk.extend([1u8, 0xff, 0xff, 0xff]);
+        assert!(Ticket::decode(&URL_SAFE_NO_PAD.encode(&junk)).is_err());
     }
 
     #[test]
@@ -335,6 +421,7 @@ mod tests {
             invitee_pubkey: *bob.verifying_key().as_bytes(),
             role: ShareRole::Sync,
             inviter_addr: None,
+            settings: None,
         };
         let s = t.encode().unwrap();
         let err = Ticket::decode(&s).unwrap_err().to_string();
@@ -357,6 +444,7 @@ mod tests {
             invitee_pubkey: *bob.verifying_key().as_bytes(),
             role: ShareRole::Sync,
             inviter_addr: None,
+            settings: None,
         };
         let err = Ticket::decode(&t.encode().unwrap())
             .unwrap_err()
@@ -380,6 +468,7 @@ mod tests {
             invitee_pubkey: *bob.verifying_key().as_bytes(),
             role: ShareRole::Sync,
             inviter_addr: Some(addr.clone()),
+            settings: None,
         };
         let back = Ticket::decode(&t.encode().unwrap()).unwrap();
         assert_eq!(back.inviter_addr, Some(addr));
@@ -397,6 +486,7 @@ mod tests {
             invitee_pubkey: *bob.verifying_key().as_bytes(),
             role: ShareRole::Sync,
             inviter_addr: None,
+            settings: None,
         }
     }
 
