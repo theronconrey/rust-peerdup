@@ -197,6 +197,17 @@ impl Access {
         self.hook.notices.subscribe()
     }
 
+    /// Nodes with an open connection the members-only gate let in. Each is
+    /// a member of some running share here; the idle timeout counts them
+    /// as seen now for the shares they are members of (`lastseen.rs`).
+    pub fn connected(&self) -> Vec<MemberId> {
+        lock(&self.hook.live)
+            .open_nodes()
+            .into_iter()
+            .map(MemberId)
+            .collect()
+    }
+
     /// Forget a share that stopped or was removed: its members (unless in
     /// another share) and its blobs.
     pub async fn remove_share(&self, share_id: &str) {
@@ -491,6 +502,15 @@ impl<C: Live> LiveConnections<C> {
         }
     }
 
+    /// Nodes with at least one connection still open.
+    pub fn open_nodes(&self) -> Vec<NodeId> {
+        self.by_node
+            .iter()
+            .filter(|(_, list)| list.iter().any(|c| !c.is_closed()))
+            .map(|(node, _)| *node)
+            .collect()
+    }
+
     /// Close every connection `node` has open and forget them; returns
     /// how many were open.
     pub fn close_all(&mut self, node: &NodeId, reason: &[u8]) -> usize {
@@ -691,6 +711,22 @@ mod tests {
         assert_eq!(live.count(&a), 0, "records are dropped");
         assert_eq!(live.close_all(&a, b"x"), 0, "nothing left to close");
         assert_eq!(live.count(&b), 1);
+    }
+
+    #[test]
+    fn only_nodes_with_an_open_connection_count_as_connected() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let mut live = LiveConnections::default();
+        let (a1, b1, b2) = (Fake::open(), Fake::open(), Fake::open());
+        live.insert(a, a1.clone());
+        live.insert(b, b1.clone());
+        live.insert(b, b2.clone());
+        let mut open = live.open_nodes();
+        open.sort();
+        assert_eq!(open, vec![a, b]);
+        a1.close(b"x");
+        b1.close(b"x");
+        assert_eq!(live.open_nodes(), vec![b], "b still has one open");
     }
 
     #[test]
