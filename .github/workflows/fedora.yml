@@ -118,7 +118,7 @@ jobs:
 
       - name: Keep the installed binary for the cross-network test
         if: matrix.image == 'fedora:latest'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rust-peerdup-rpm-binary
           path: /usr/bin/rust-peerdup
