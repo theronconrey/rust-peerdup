@@ -134,7 +134,8 @@ pd a share-invite "$X" "$pub_c" --auth-role writer 2>/dev/null | pd c share-join
 ok "X=$X Y=$Y"
 
 # Messages of share $2 that daemon $1 received with kind $3 (test hook).
-heard() { lines "$1" "test hook: gossip message received" "share_id=$2" | grep -F -- "kind=$3" | grep -c . || true; }
+# (tracing quotes the kind: kind="announce".)
+heard() { lines "$1" "test hook: gossip message received" "share_id=$2" | grep -E -- "kind=\"?$3\"?( |\$)" | grep -c . || true; }
 # X's content (announce, presence, settings) that daemon $1 received.
 x_content() { echo $(( $(heard "$1" "$X" announce) + $(heard "$1" "$X" presence) + $(heard "$1" "$X" settings) )); }
 
