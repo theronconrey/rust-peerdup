@@ -18,6 +18,7 @@ mod rotation;
 mod settings;
 mod share;
 mod share_state;
+mod skew;
 mod ticket;
 mod tombstone;
 mod transfer;
@@ -116,7 +117,9 @@ enum Cmd {
     /// List members not seen for longer than --idle and remove them in one
     /// batch, with one key rotation (Owners only). Owners and this node
     /// are never listed. Asks first unless --yes. Works whether or not the
-    /// share has an idle timeout.
+    /// share has an idle timeout. Refused while the other members' clocks
+    /// say this node's clock is off by more than 10 minutes, unless --yes
+    /// --ignore-clock.
     SharePrune {
         id: String,
         /// How long a member must have gone unseen, like 30d or 12w; at
@@ -126,6 +129,10 @@ enum Cmd {
         /// Don't ask before removing.
         #[arg(long, default_value_t = false)]
         yes: bool,
+        /// With --yes: prune even if the other members' clocks say this
+        /// node's clock is wrong (members may only look idle because of it).
+        #[arg(long, default_value_t = false)]
+        ignore_clock: bool,
     },
     /// List configured shares.
     ShareList,
@@ -246,11 +253,16 @@ async fn main() -> Result<()> {
                 None => cmd_share_set(id, idle).await,
             }
         }
-        Cmd::SharePrune { id, idle, yes } => {
+        Cmd::SharePrune {
+            id,
+            idle,
+            yes,
+            ignore_clock,
+        } => {
             let limit = settings::parse_prune_idle(&idle, &settings::timing())?;
             match direct_dir {
                 Some(dd) => cmd_share_prune_direct(dd, id, limit, yes),
-                None => cmd_share_prune(id, limit, yes).await,
+                None => cmd_share_prune(id, limit, yes, ignore_clock).await,
             }
         }
         Cmd::ShareList => match direct_dir {
@@ -387,7 +399,7 @@ async fn cmd_share_set(id: String, idle: Option<u64>) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_share_prune(id: String, limit: u64, yes: bool) -> Result<()> {
+async fn cmd_share_prune(id: String, limit: u64, yes: bool, ignore_clock: bool) -> Result<()> {
     let client = client::DaemonClient::connect().await?;
     let me = auth::MemberId::from_hex(&client.whoami().await?)?;
     let rows = client
@@ -396,12 +408,20 @@ async fn cmd_share_prune(id: String, limit: u64, yes: bool) -> Result<()> {
         .iter()
         .map(idle::from_wire)
         .collect::<Result<Vec<_>>>()?;
-    let due = idle::idle_members(&rows, me, limit, chrono::Utc::now().timestamp());
+    let clock = skew::Estimate::from_wire(&client.share_clock(&id).await?)?;
+    let ignoring = prune_clock_gate(&id, Some(clock), yes, ignore_clock)?;
+    let now = skew::wall_now();
+    let due = match clock {
+        skew::Estimate::Within { offset, .. } => {
+            idle::idle_by_both_clocks(&rows, me, limit, now, offset)
+        }
+        _ => idle::idle_members(&rows, me, limit, now),
+    };
     if !confirm_prune(&id, limit, &due, yes)? {
         return Ok(());
     }
     let members: Vec<String> = due.iter().map(|d| d.member.to_hex()).collect();
-    let epoch = client.share_prune(&id, limit, members).await?;
+    let epoch = client.share_prune(&id, limit, members, ignoring).await?;
     println!(
         "Removed {} member{} from share {id}; rotated the key to epoch {epoch}.",
         due.len(),
@@ -409,6 +429,55 @@ async fn cmd_share_prune(id: String, limit: u64, yes: bool) -> Result<()> {
     );
     println!("The daemon sends the new key to the remaining members on the next announce tick.");
     Ok(())
+}
+
+/// Check this node's clock before `share-prune`. Skewed by the other
+/// members' clocks: refused unless `yes` and `ignore_clock`, which returns
+/// `true` (prune on this clock anyway). Not checked (`None` in direct
+/// mode, or too few members online): a note with the time this clock
+/// reads, so the person can check it.
+fn prune_clock_gate(
+    id: &str,
+    clock: Option<skew::Estimate>,
+    yes: bool,
+    ignore_clock: bool,
+) -> Result<bool> {
+    match clock {
+        Some(skew::Estimate::Within { .. }) => Ok(false),
+        Some(skew::Estimate::Skewed { offset, peers }) => {
+            let off = skew::describe_offset(offset);
+            eprintln!(
+                "Warning: by the clocks of {peers} other member{} of share {id}, this node's \
+                 clock is {off} theirs (offset {offset}s; tolerance {} minutes). Members may \
+                 look idle only because of it.",
+                if peers == 1 { "" } else { "s" },
+                skew::CLOCK_TOLERANCE_SECS / 60
+            );
+            if yes && ignore_clock {
+                eprintln!("--ignore-clock: pruning by this node's clock anyway.");
+                Ok(true)
+            } else {
+                Err(anyhow!(
+                    "not pruning share {id}: this node's clock is {off} the other members' \
+                     (offset {offset}s). Fix the clock, or run share-prune again with \
+                     --yes --ignore-clock"
+                ))
+            }
+        }
+        Some(skew::Estimate::TooFew { .. }) | None => {
+            let reads = lastseen::describe_time(Some(skew::wall_now()));
+            eprintln!(
+                "Note: this node's clock could not be checked against the other members' \
+                 ({}). It reads {reads}; check that it is right.",
+                if clock.is_some() {
+                    "too few of them online"
+                } else {
+                    "no daemon running"
+                }
+            );
+            Ok(false)
+        }
+    }
 }
 
 /// Print the members `share-prune` would remove and ask (unless `yes`).
@@ -420,7 +489,7 @@ fn confirm_prune(id: &str, limit: u64, due: &[idle::Idle], yes: bool) -> Result<
         return Ok(false);
     }
     println!("Members of share {id} not seen for longer than {span}:");
-    let now = chrono::Utc::now().timestamp();
+    let now = skew::wall_now();
     for d in due {
         let seen = match d.last_seen {
             Some(_) => lastseen::describe_ago(d.last_seen, now),
@@ -537,14 +606,21 @@ async fn cmd_share_members(id: String) -> Result<()> {
     }
     let timeout = client.share_idle_timeout(&id).await?;
     let me = me.and_then(|h| auth::MemberId::from_hex(&h).ok());
-    print_members((timeout > 0).then_some(timeout), &rows, me);
+    let clock = client
+        .share_clock(&id)
+        .await
+        .ok()
+        .and_then(|w| skew::Estimate::from_wire(&w).ok());
+    print_members((timeout > 0).then_some(timeout), clock, &rows, me);
     Ok(())
 }
 
-/// The share-members table: the idle timeout, then each member's key,
-/// role and last-seen time.
+/// The share-members table: the idle timeout, this node's clock if the
+/// other members' clocks say it is off (or, with a timeout, if it can't
+/// be checked), then each member's key, role and last-seen time.
 fn print_members(
     idle_timeout: Option<u64>,
+    clock: Option<skew::Estimate>,
     rows: &[idle::MemberActivity],
     me: Option<auth::MemberId>,
 ) {
@@ -555,7 +631,20 @@ fn print_members(
         ),
         None => println!("Idle timeout: off"),
     }
-    let now = chrono::Utc::now().timestamp();
+    match clock {
+        Some(skew::Estimate::Skewed { offset, peers }) => println!(
+            "Clock: {} the other members' by {peers} of their clocks (offset {offset}s, \
+             tolerance {} minutes); idle members are not removed until it is fixed",
+            skew::describe_offset(offset),
+            skew::CLOCK_TOLERANCE_SECS / 60
+        ),
+        Some(skew::Estimate::TooFew { peers, need }) if idle_timeout.is_some() => println!(
+            "Clock: not checked ({peers} of the {need} members needed online); \
+             idle members are not removed until it is"
+        ),
+        _ => {}
+    }
+    let now = skew::wall_now();
     println!("{:<66} {:<8} {:<10}", "PEER_PUBKEY", "ROLE", "LAST_SEEN");
     for r in rows {
         let (seen, marker) = if Some(r.member) == me {
@@ -763,7 +852,9 @@ fn cmd_share_prune_direct(data_dir: PathBuf, id: String, limit: u64, yes: bool) 
     let seen = lastseen::LastSeen::load(&data_dir, &id)?;
     let me = auth::MemberId(*identity.verifying_key().as_bytes());
     let rows = idle::activity(auth_state.members(group_id), &seen);
-    let due = idle::idle_members(&rows, me, limit, chrono::Utc::now().timestamp());
+    // No daemon here, so no clock samples: say what the clock reads.
+    prune_clock_gate(&id, None, yes, false)?;
+    let due = idle::idle_members(&rows, me, limit, skew::wall_now());
     if !confirm_prune(&id, limit, &due, yes)? {
         return Ok(());
     }
@@ -906,7 +997,7 @@ fn cmd_share_members_direct(data_dir: PathBuf, id: String) -> Result<()> {
     let seen = lastseen::LastSeen::load(&data_dir, &id).unwrap_or_default();
     let rows = idle::activity(auth_state.members(group_id), &seen);
     let timeout = settings::load(&data_dir, &id)?.and_then(|s| s.idle_timeout_secs);
-    print_members(timeout, &rows, me);
+    print_members(timeout, None, &rows, me);
     Ok(())
 }
 
@@ -1155,7 +1246,51 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod cli_tests {
     use super::Cli;
-    use clap::CommandFactory;
+    use clap::{CommandFactory, Parser};
+
+    /// share-prune with a skewed clock needs --yes and --ignore-clock.
+    #[test]
+    fn prune_refuses_a_skewed_clock_without_both_flags() {
+        use super::{prune_clock_gate, skew::Estimate};
+        let skewed = Some(Estimate::Skewed {
+            offset: -3 * 3600,
+            peers: 2,
+        });
+        for (yes, ignore) in [(false, false), (true, false), (false, true)] {
+            let err = prune_clock_gate("s", skewed, yes, ignore)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("3h 0m ahead of"), "{err}");
+            assert!(err.contains("--ignore-clock"), "{err}");
+        }
+        assert!(prune_clock_gate("s", skewed, true, true).unwrap());
+        let within = Some(Estimate::Within {
+            offset: 5,
+            peers: 2,
+        });
+        assert!(!prune_clock_gate("s", within, false, false).unwrap());
+        let unchecked = Some(Estimate::TooFew { peers: 0, need: 1 });
+        assert!(!prune_clock_gate("s", unchecked, false, false).unwrap());
+        assert!(!prune_clock_gate("s", None, true, true).unwrap());
+        let cli = Cli::try_parse_from([
+            "rust-peerdup",
+            "share-prune",
+            "abc",
+            "--idle",
+            "30d",
+            "--yes",
+            "--ignore-clock",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            super::Cmd::SharePrune {
+                yes: true,
+                ignore_clock: true,
+                ..
+            }
+        ));
+    }
 
     /// The RPM's man page is made by help2man, which Fedora builds without
     /// locale support: non-ASCII in --help comes out as a page that is not

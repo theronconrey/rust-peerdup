@@ -360,34 +360,47 @@ impl Daemon1Iface {
         Ok(rows.iter().map(crate::idle::to_wire).collect())
     }
 
+    /// This node's clock by the other members' presence messages:
+    /// `(state, offset, peers, need)`. The state is `within` or `skewed`
+    /// (more than 10 minutes off), with `offset` their clocks minus ours in
+    /// seconds (negative: ours is ahead) over `peers` members; or
+    /// `too-few`, with fewer than `need` members online to tell.
+    async fn share_clock(&self, id: &str) -> zbus::fdo::Result<crate::skew::WireEstimate> {
+        let tx = self.share_sender(id).await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(ShareCommand::Clock { reply: reply_tx })
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("share task no longer running".to_string()))?;
+        let estimate = reply_rx
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("share task dropped reply".to_string()))?
+            .map_err(fdo_err)?;
+        Ok(estimate.to_wire())
+    }
+
     /// Remove `members` (hex) from a share in one batch, with one key
     /// rotation pass, if each is still idle for longer than `idle_secs`.
-    /// Owners only. Returns the new epoch.
+    /// Owners only. Refused while this node's clock looks wrong
+    /// (`ShareClock`); with it in step, each member must be idle by both
+    /// clocks. Returns the new epoch.
     async fn share_prune(
         &self,
         id: &str,
         idle_secs: u64,
         members: Vec<String>,
     ) -> zbus::fdo::Result<u64> {
-        let members = members
-            .iter()
-            .map(|m| MemberId::from_hex(m))
-            .collect::<anyhow::Result<Vec<_>>>()
-            .context("parsing member public keys")
-            .map_err(fdo_err)?;
-        let tx = self.share_sender(id).await?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(ShareCommand::Prune {
-            idle: idle_secs,
-            members,
-            reply: reply_tx,
-        })
-        .await
-        .map_err(|_| zbus::fdo::Error::Failed("share task no longer running".to_string()))?;
-        reply_rx
-            .await
-            .map_err(|_| zbus::fdo::Error::Failed("share task dropped reply".to_string()))?
-            .map_err(fdo_err)
+        self.prune(id, idle_secs, members, false).await
+    }
+
+    /// `SharePrune` that goes ahead on this node's clock even if the other
+    /// members' clocks say it is wrong (`share-prune --yes --ignore-clock`).
+    async fn share_prune_ignoring_clock(
+        &self,
+        id: &str,
+        idle_secs: u64,
+        members: Vec<String>,
+    ) -> zbus::fdo::Result<u64> {
+        self.prune(id, idle_secs, members, true).await
     }
 
     /// Leave a share: the share task signs this node's own `Remove`,
@@ -461,6 +474,36 @@ impl Daemon1Iface {
 }
 
 impl Daemon1Iface {
+    /// `SharePrune` and `SharePruneIgnoringClock`.
+    async fn prune(
+        &self,
+        id: &str,
+        idle_secs: u64,
+        members: Vec<String>,
+        ignore_clock: bool,
+    ) -> zbus::fdo::Result<u64> {
+        let members = members
+            .iter()
+            .map(|m| MemberId::from_hex(m))
+            .collect::<anyhow::Result<Vec<_>>>()
+            .context("parsing member public keys")
+            .map_err(fdo_err)?;
+        let tx = self.share_sender(id).await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(ShareCommand::Prune {
+            idle: idle_secs,
+            members,
+            ignore_clock,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| zbus::fdo::Error::Failed("share task no longer running".to_string()))?;
+        reply_rx
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("share task dropped reply".to_string()))?
+            .map_err(fdo_err)
+    }
+
     /// Look up the per-share command sender. Returns a `not found` fdo
     /// error if the share isn't currently running.
     async fn share_sender(

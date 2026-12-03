@@ -255,16 +255,22 @@ impl Presence {
     /// Accept only a presence signed for this share by a current member
     /// (any role), with at most `MAX_VIEW` entries and a send time no
     /// later than the announce bound (`announce::MAX_CLOCK_SKEW_MINUTES`).
+    /// The share loop runs the two halves itself, taking a clock sample in
+    /// between.
+    #[cfg(test)]
     pub fn verify(&self, auth: &AuthState, group: MemberId, now: Ts) -> Result<()> {
+        self.verify_sender(auth, group)?;
+        self.check_sent_at(now)
+    }
+
+    /// The signature and the sender only: a current member signed this for
+    /// this share. Enough to take its send time as a clock sample
+    /// (`skew.rs`), even one too far ahead to count as activity.
+    pub fn verify_sender(&self, auth: &AuthState, group: MemberId) -> Result<()> {
         if self.view.len() > MAX_VIEW {
             return Err(anyhow!(
                 "presence view has {} entries (limit {MAX_VIEW})",
                 self.view.len()
-            ));
-        }
-        if self.sent_at > now + MAX_CLOCK_SKEW_MINUTES * 60 {
-            return Err(anyhow!(
-                "presence sent more than {MAX_CLOCK_SKEW_MINUTES} minutes in the future"
             ));
         }
         let key = VerifyingKey::from_bytes(&self.sender.0)
@@ -276,6 +282,16 @@ impl Presence {
         }
         if !auth.is_member(group, self.sender) {
             return Err(anyhow!("presence from a non-member"));
+        }
+        Ok(())
+    }
+
+    /// A send time no later than the announce bound.
+    pub fn check_sent_at(&self, now: Ts) -> Result<()> {
+        if self.sent_at > now + MAX_CLOCK_SKEW_MINUTES * 60 {
+            return Err(anyhow!(
+                "presence sent more than {MAX_CLOCK_SKEW_MINUTES} minutes in the future"
+            ));
         }
         Ok(())
     }
@@ -435,6 +451,8 @@ mod tests {
 
         let late = Presence::sign(&s.b, s.group, NOW + 11 * 60, vec![]);
         assert!(late.verify(&s.state, s.group, NOW).is_err());
+        // Still a member's signed send time: a clock sample, not activity.
+        late.verify_sender(&s.state, s.group).unwrap();
         let soon = Presence::sign(&s.b, s.group, NOW + 9 * 60, vec![]);
         soon.verify(&s.state, s.group, NOW).unwrap();
 

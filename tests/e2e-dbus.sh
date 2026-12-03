@@ -149,7 +149,8 @@ INTROSPECT=$(busctl --user introspect "${DBUS_NAME}" /org/peerdup/Daemon1 2>&1) 
 
 for method in Whoami ShareList ShareAdd ShareJoin ShareInvite ShareRevoke \
               ShareMembers SharePeers ShareRotateKey ShareRemove \
-              ShareSet ShareIdleTimeout ShareActivity SharePrune; do
+              ShareSet ShareIdleTimeout ShareActivity SharePrune \
+              ShareClock SharePruneIgnoringClock; do
     if ! echo "$INTROSPECT" | grep -q "\.${method} "; then
         if ! echo "$INTROSPECT" | grep -q " ${method} "; then
             echo "$INTROSPECT" >&2
