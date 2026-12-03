@@ -1570,7 +1570,76 @@ fails, before writing anything; `share-join` prints the timeout.
   were away longest go: being offline that long counts as leaving;
 - nothing while the keyring is behind the required epoch or a rotation
   for a later epoch is buffered (a leave's or another Owner's
-  revocation's key is on its way).
+  revocation's key is on its way);
+- nothing while the other members' clocks say this node's clock is off
+  by more than 10 minutes, or too few members are online to tell, and a
+  member goes only if it is idle by both clocks ("Clock check", below).
+
+**Clock check** (`src/skew.rs`). Received times are clamped to the
+local clock, but that guards nothing if the local clock is itself wrong:
+an Owner whose clock runs a year fast sees every non-Owner as idle. So
+the Owner's daemon asks the members' clocks before it removes anyone:
+- *Samples.* Every verified presence (signature and sender checked, a
+  current member) is a sample: its signed `sent_at` and the monotonic
+  time it arrived. Per member only the sample with the latest `sent_at`
+  is held: an older one is a replay (anyone on the topic can replay a
+  presence) or a late delivery, and could only make this clock look
+  ahead; once the held one is stale a lower `sent_at` is taken again, so
+  a member whose fast clock was fixed isn't stuck. A presence too far in
+  the future to count as activity (`announce::MAX_CLOCK_SKEW_MINUTES`)
+  still gives a sample: that is how a slow local clock shows. Samples
+  are memory only, dropped for non-members, and count for 15 minutes
+  (monotonic). Announces don't count: their signed timestamp is the
+  version's time, re-sent unchanged every tick, not a send time.
+- *Estimate.* At a check each sample's member clock is carried forward on
+  the monotonic clock (`sent_at + age`) and the wall clock subtracted;
+  the estimate is the median over members. Of an even count it takes
+  the middle value further from zero, so with two members one can't
+  hide a skew the other shows. Carrying forward means a wall-clock jump
+  after the samples arrived shows at once, not a minute later. Network
+  delay makes each offset a few seconds low; the tolerance is minutes.
+  A suspend (the monotonic clock stops) makes samples look as if this
+  clock jumped ahead: removals wait for fresh presences. Fail-safe.
+- *Minimum.* At least 2 members with a fresh sample when the share has 3
+  or more other members, else 1 (`skew::min_peers`). The members about to
+  be removed are offline by definition, so asking for 2 out of 2 others
+  would mean a share of three never removes its idle member. With no
+  member online nothing is removed (`Hold::ClockUnchecked`): an Owner
+  alone with only idle members needs `share-prune --yes --ignore-clock`.
+- *Tolerance.* `skew::CLOCK_TOLERANCE_SECS`, 10 minutes: the bound
+  presence and announces already use for a future send time, so a slow
+  clock past it shows the same way it is refused. Far above network delay
+  and NTP error, far below the shortest timeout (7 days): it never blocks
+  a healthy node, and no skew it lets through matters.
+- *Two clocks.* With the clock within tolerance a member goes only if it
+  is idle at `now` and at `now + offset` (`idle::idle_by_both_clocks`).
+- *Logging.* `Hold::ClockSkewed` logs one warning per share with the
+  offset (again only after the reason changed); the check reruns every
+  `check_every`.
+- *share-prune.* The CLI asks the daemon (`ShareClock`). If the clock
+  is skewed, or can't be checked (too few members online, or direct mode
+  with `--data-dir`: no daemon, no samples), it refuses, saying which
+  (the offset, or why it can't check and what the local clock reads),
+  unless `--yes --ignore-clock`, which uses `SharePruneIgnoringClock`.
+  `--ignore-clock` always means "I've checked my clock". `SharePrune`
+  itself refuses in both cases, so an older CLI can't bypass it. In step:
+  both clocks, in the CLI and the daemon.
+- *Visibility.* `share-members` shows the offset when it is over the
+  tolerance, and "not checked" when the share has a timeout and too few
+  members are online; D-Bus `ShareClock` returns `(state, offset, peers,
+  need)`.
+
+What it does and doesn't cover: it stops an honest Owner with a wrong
+clock (fast or slow, set wrong or jumped) from removing members, and a
+single member with a wrong clock among three or more online doesn't
+sway it. It is not a defence against the members: a member signs any
+`sent_at` it likes, so with one other member online that member alone
+decides, and a colluding majority of members with skewed clocks (or
+lying) can make a fast Owner's clock look right. That is out of scope,
+as members can already keep each other in. It doesn't check the clocks
+of the members whose times were merged into the view; those are clamped
+as before. And it can only hold removals back: with too few members
+online an Owner's daemon removes nobody, which is the point.
 
 **One batch** (`daemon::remove_members`, shared with `share-prune` in the
 daemon and in direct mode): one signed `Remove` per member, then the key
@@ -1612,4 +1681,8 @@ view granularity to 1 s. `tests/e2e-idle.sh` runs on it: an Owner, a
 Writer and a Reader; the joiners see the timeout; the Writer's
 `share-set` is refused and the Owner's reaches it; the Reader goes
 offline and is removed with one rotation; the Writer stays and syncs
-under the new key.
+under the new key. Then the Owner restarts with
+`PEERDUP_TEST_CLOCK_OFFSET=10800` (same feature; `skew::wall_now` reads
+it, so the idle timeout's clock is three hours fast, announces are not):
+the Writer looks idle by the Owner's clock, the Writer's presence says
+the clock is ahead, and the Owner warns once and removes nobody.

@@ -13,11 +13,15 @@
 //! - nobody acts before `Timing::warmup` has passed since the daemon
 //!   started, nor after an absence longer than the timeout until it has
 //!   heard a fresh view from another member (or has itself watched for a
-//!   whole timeout), nor while a key rotation is still on its way.
+//!   whole timeout), nor while a key rotation is still on its way;
+//! - nobody acts unless the other members' clocks say this node's clock is
+//!   right (`skew.rs`), and a member goes only if it is idle by this
+//!   node's clock and by theirs (`idle_by_both_clocks`).
 
 use crate::auth::{AuthRole, MemberId};
 use crate::lastseen::{LastSeen, Ts};
 use crate::settings::Timing;
+use crate::skew::Estimate;
 use anyhow::{anyhow, Result};
 use std::time::Duration;
 
@@ -75,6 +79,24 @@ pub fn idle_members(rows: &[MemberActivity], me: MemberId, limit: u64, now: Ts) 
         .collect()
 }
 
+/// Members idle for longer than `limit` by this node's clock (`now`) and
+/// by the other members' clocks (`now + offset`, `offset` from
+/// `skew::Estimate`). Within the tolerance the two differ by minutes; the
+/// check keeps a member that only looks idle because this clock is ahead.
+pub fn idle_by_both_clocks(
+    rows: &[MemberActivity],
+    me: MemberId,
+    limit: u64,
+    now: Ts,
+    offset: i64,
+) -> Vec<Idle> {
+    let by_theirs = idle_members(rows, me, limit, now.saturating_add(offset));
+    idle_members(rows, me, limit, now)
+        .into_iter()
+        .filter(|i| by_theirs.iter().any(|t| t.member == i.member))
+        .collect()
+}
+
 /// The limit this node applies: the timeout for the designated Owner,
 /// the timeout plus `owner_grace` for any other Owner, so the designated
 /// one acts first and the others only step in when it is gone.
@@ -103,6 +125,13 @@ pub enum Hold {
     /// epoch is buffered: a leave's or another Owner's revocation's key is
     /// on its way. Minting now would fork it.
     KeyInFlight,
+    /// The other members' clocks say this node's clock is off by more than
+    /// `skew::CLOCK_TOLERANCE_SECS`; members would look idle (or not)
+    /// wrongly.
+    ClockSkewed,
+    /// Too few members online to check this node's clock: no evidence, no
+    /// removal.
+    ClockUnchecked,
 }
 
 /// What `may_enforce` looks at.
@@ -120,10 +149,21 @@ pub struct Situation {
     pub current_epoch: u64,
     pub required_epoch: u64,
     pub rotation_buffered: bool,
+    /// This node's clock by the other members' (`skew::ClockSamples`).
+    pub clock: Estimate,
 }
 
-/// The timeout to enforce now, or why not.
-pub fn may_enforce(s: &Situation, t: &Timing) -> Result<u64, Hold> {
+/// What an Owner's daemon enforces now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Enforce {
+    pub timeout: u64,
+    /// The other members' clocks minus this one's (`idle_by_both_clocks`).
+    pub offset: i64,
+}
+
+/// The timeout to enforce now, and the clock offset to check it with, or
+/// why not.
+pub fn may_enforce(s: &Situation, t: &Timing) -> Result<Enforce, Hold> {
     let Some(timeout) = s.timeout else {
         return Err(Hold::NoTimeout);
     };
@@ -140,7 +180,11 @@ pub fn may_enforce(s: &Situation, t: &Timing) -> Result<u64, Hold> {
     if s.current_epoch < s.required_epoch || s.rotation_buffered {
         return Err(Hold::KeyInFlight);
     }
-    Ok(timeout)
+    match s.clock {
+        Estimate::Within { offset, .. } => Ok(Enforce { timeout, offset }),
+        Estimate::Skewed { .. } => Err(Hold::ClockSkewed),
+        Estimate::TooFew { .. } => Err(Hold::ClockUnchecked),
+    }
 }
 
 /// A row for D-Bus: `(member hex, role, last seen or -1, added or -1)`.
@@ -284,13 +328,21 @@ mod tests {
             current_epoch: 3,
             required_epoch: 3,
             rotation_buffered: false,
+            clock: Estimate::Within {
+                offset: 2,
+                peers: 2,
+            },
         }
+    }
+
+    fn timeout_of(r: Result<Enforce, Hold>) -> Result<u64, Hold> {
+        r.map(|e| e.timeout)
     }
 
     #[test]
     fn an_owner_acts_after_the_warmup_with_its_keys_current() {
         let t = PRODUCTION;
-        assert_eq!(may_enforce(&situation(), &t), Ok(30 * 86_400));
+        assert_eq!(timeout_of(may_enforce(&situation(), &t)), Ok(30 * 86_400));
         let s = Situation {
             timeout: None,
             ..situation()
@@ -332,24 +384,102 @@ mod tests {
             fresh_view: true,
             ..back
         };
-        assert_eq!(may_enforce(&heard, &t), Ok(timeout));
+        assert_eq!(timeout_of(may_enforce(&heard, &t)), Ok(timeout));
         // Or it has watched for a whole timeout itself.
         let watched = Situation {
             uptime: Duration::from_secs(timeout),
             ..back
         };
-        assert_eq!(may_enforce(&watched, &t), Ok(timeout));
+        assert_eq!(timeout_of(may_enforce(&watched, &t)), Ok(timeout));
         // A shorter absence only needs the warm-up; so does a first run.
         let short = Situation {
             away: Some(timeout - 1),
             ..situation()
         };
-        assert_eq!(may_enforce(&short, &t), Ok(timeout));
+        assert_eq!(timeout_of(may_enforce(&short, &t)), Ok(timeout));
         let first = Situation {
             away: None,
             ..situation()
         };
-        assert_eq!(may_enforce(&first, &t), Ok(timeout));
+        assert_eq!(timeout_of(may_enforce(&first, &t)), Ok(timeout));
+    }
+
+    #[test]
+    fn no_removal_with_a_skewed_or_unchecked_clock() {
+        let t = PRODUCTION;
+        assert_eq!(
+            may_enforce(&situation(), &t),
+            Ok(Enforce {
+                timeout: 30 * 86_400,
+                offset: 2
+            })
+        );
+        // Three hours ahead, or behind, by the members' clocks.
+        for offset in [-3 * 3600, 3 * 3600] {
+            let s = Situation {
+                clock: Estimate::Skewed { offset, peers: 3 },
+                ..situation()
+            };
+            assert_eq!(may_enforce(&s, &t), Err(Hold::ClockSkewed));
+        }
+        // Nobody online to ask: no evidence, no removal.
+        let s = Situation {
+            clock: Estimate::TooFew { peers: 1, need: 2 },
+            ..situation()
+        };
+        assert_eq!(may_enforce(&s, &t), Err(Hold::ClockUnchecked));
+        // The other holds come first: a node warming up hasn't heard
+        // anyone yet.
+        let s = Situation {
+            uptime: Duration::ZERO,
+            clock: Estimate::TooFew { peers: 0, need: 2 },
+            ..situation()
+        };
+        assert_eq!(may_enforce(&s, &t), Err(Hold::WarmingUp));
+    }
+
+    #[test]
+    fn a_member_goes_only_if_idle_by_both_clocks() {
+        let limit = 30 * 86_400;
+        let rows = [
+            // Idle by any clock.
+            row(
+                2,
+                AuthRole::Reader,
+                Some(NOW - 90 * DAY),
+                Some(NOW - 99 * DAY),
+            ),
+            // Just past the limit here; by clocks an hour behind ours, not.
+            row(
+                3,
+                AuthRole::Reader,
+                Some(NOW - 30 * DAY - 600),
+                Some(NOW - 99 * DAY),
+            ),
+            // Seen recently.
+            row(4, AuthRole::Writer, Some(NOW - DAY), Some(NOW - 99 * DAY)),
+        ];
+        assert_eq!(
+            ids(idle_by_both_clocks(&rows, id(1), limit, NOW, 0)),
+            vec![id(2), id(3)]
+        );
+        assert_eq!(
+            ids(idle_by_both_clocks(&rows, id(1), limit, NOW, -3600)),
+            vec![id(2)]
+        );
+        // Their clocks ahead of ours: ours decides.
+        assert_eq!(
+            ids(idle_by_both_clocks(&rows, id(1), limit, NOW, 3600)),
+            vec![id(2), id(3)]
+        );
+        // A year ahead here: everyone looks idle locally, nobody by theirs.
+        let fast = NOW + 365 * DAY;
+        let recent = [
+            row(2, AuthRole::Reader, Some(NOW - 60), Some(NOW - 99 * DAY)),
+            row(3, AuthRole::Writer, Some(NOW - 60), Some(NOW - 99 * DAY)),
+        ];
+        assert_eq!(idle_members(&recent, id(1), limit, fast).len(), 2);
+        assert!(idle_by_both_clocks(&recent, id(1), limit, fast, -365 * DAY).is_empty());
     }
 
     #[test]

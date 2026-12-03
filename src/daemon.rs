@@ -11,6 +11,7 @@ use crate::rotation::{self, SignedRotation, VerifyOutcome};
 use crate::settings::{self, SignedSettings, Timing};
 use crate::share::{self, ShareConfig, ShareRole};
 use crate::share_state::{self, PersistedState};
+use crate::skew::{self, ClockSamples, Estimate};
 use crate::ticket::{self, Ticket, TICKET_VERSION};
 use crate::tombstone::{self, Tombstone};
 use crate::transfer::{self, BlobCache, FileHash, Transfer, PEERDUP_DIR_NAME};
@@ -97,7 +98,14 @@ pub enum ShareCommand {
     Prune {
         idle: u64,
         members: Vec<MemberId>,
+        /// Go ahead even if this node's clock looks wrong (`share-prune
+        /// --yes --ignore-clock`).
+        ignore_clock: bool,
         reply: oneshot::Sender<Result<u64 /* new_epoch */>>,
+    },
+    /// This node's clock by the other members' (`skew.rs`).
+    Clock {
+        reply: oneshot::Sender<Result<Estimate>>,
     },
     /// Leave the share: author our own `Remove`, replace the share's state
     /// with a tombstone, and send the `Remove` until a member confirms it.
@@ -109,16 +117,27 @@ pub enum ShareCommand {
     },
 }
 
-/// The share loop's state for the idle timeout: the settings record and
-/// the last-seen times.
+/// The share loop's state for the idle timeout: the settings record, the
+/// last-seen times and the clock samples.
 struct IdleState {
     settings: Option<SignedSettings>,
     seen: LastSeen,
+    clock: ClockSamples,
+    /// When the share loop started, on the monotonic clock the samples use.
+    started: tokio::time::Instant,
 }
 
 impl IdleState {
     fn timeout(&self) -> Option<u64> {
         self.settings.as_ref().and_then(|s| s.idle_timeout_secs)
+    }
+
+    /// This node's clock by the fresh samples of the other current members.
+    fn clock_estimate(&self, auth_state: &AuthState, group_id: MemberId, me: MemberId) -> Estimate {
+        let mut others = member_ids(auth_state, group_id);
+        others.retain(|m| *m != me);
+        self.clock
+            .estimate(&others, skew::wall_now(), self.started.elapsed())
     }
 }
 
@@ -807,6 +826,14 @@ async fn sync_loop(
         tracing::warn!(share_id = %config.id,
             "PEERDUP_TEST_IDLE_UNIT=seconds: idle timeouts run on test timing (test builds only)");
     }
+    #[cfg(feature = "idle-test-hooks")]
+    {
+        if let Some(shift) = skew::test_clock_offset() {
+            tracing::warn!(share_id = %config.id, shift,
+                "PEERDUP_TEST_CLOCK_OFFSET: the idle timeout reads a shifted clock (test builds only)");
+        }
+    }
+    let started = tokio::time::Instant::now();
     let mut idle_state = IdleState {
         settings: settings::load(&data_dir, &config.id).unwrap_or_else(|e| {
             tracing::warn!(error = ?e, share_id = %config.id,
@@ -818,8 +845,10 @@ async fn sync_loop(
                 "could not load the last-seen times; starting afresh");
             LastSeen::default()
         }),
+        clock: ClockSamples::default(),
+        started,
     };
-    let started_at = Utc::now().timestamp();
+    let started_at = skew::wall_now();
     let away: Option<u64> = idle_state
         .seen
         .heartbeat()
@@ -831,7 +860,6 @@ async fn sync_loop(
         tracing::info!(share_id = %config.id, idle_timeout = %settings::format_duration(t),
             "members not seen for longer than the idle timeout are removed by an Owner");
     }
-    let started = tokio::time::Instant::now();
     let mut fresh_view = false;
     let mut presence_due = started;
     let mut save_due = started;
@@ -1034,7 +1062,7 @@ async fn sync_loop(
                     publish_msg(&topic_handle, ShareMsg::Settings(s.clone()), &config.id, "settings").await;
                 }
                 // Members with an open connection through the gate are online.
-                let now = Utc::now().timestamp();
+                let now = skew::wall_now();
                 for m in access.connected() {
                     if auth_state.is_member(group_id, m) {
                         idle_state.seen.observe(m, now, now);
@@ -1054,7 +1082,7 @@ async fn sync_loop(
                 }
             }
             _ = idle_tick.tick() => {
-                let now = Utc::now().timestamp();
+                let now = skew::wall_now();
                 let have = key.read().await.current_epoch();
                 // A record whose author is no longer an Owner is refused by
                 // anyone who hasn't accepted it yet: the designated Owner
@@ -1071,6 +1099,7 @@ async fn sync_loop(
                         }
                     }
                 }
+                idle_state.clock.retain_members(&member_ids(&auth_state, group_id));
                 let situation = idle::Situation {
                     timeout: idle_state.timeout(),
                     is_owner: auth_state.role_of(group_id, me) == Some(AuthRole::Owner),
@@ -1080,21 +1109,33 @@ async fn sync_loop(
                     current_epoch: have,
                     required_epoch: required,
                     rotation_buffered: rotation_buffer.iter().any(|r| r.epoch > have),
+                    clock: idle_state.clock_estimate(&auth_state, group_id, me),
                 };
                 match idle::may_enforce(&situation, &timing) {
                     Err(hold) => {
+                        // One line per share each time the reason changes;
+                        // the check runs again on the next tick.
                         if idle_hold != Some(hold) {
                             idle_hold = Some(hold);
                             match hold {
+                                idle::Hold::ClockSkewed => tracing::warn!(
+                                    share_id = %config.id,
+                                    offset_secs = situation.clock.offset().unwrap_or(0),
+                                    tolerance_secs = skew::CLOCK_TOLERANCE_SECS,
+                                    "not removing idle members: by the other members' clocks this node's clock is {} theirs; fix the clock (is NTP running?)",
+                                    skew::describe_offset(situation.clock.offset().unwrap_or(0))),
+                                idle::Hold::ClockUnchecked => tracing::info!(
+                                    share_id = %config.id, clock = ?situation.clock,
+                                    "not removing idle members for now: too few members online to check this node's clock"),
                                 idle::Hold::BackFromAbsence | idle::Hold::KeyInFlight => tracing::info!(
                                     share_id = %config.id, ?hold, "not removing idle members for now"),
                                 _ => tracing::debug!(share_id = %config.id, ?hold, "not removing idle members"),
                             }
                         }
                     }
-                    Ok(timeout) => {
+                    Ok(idle::Enforce { timeout, offset }) => {
                         idle_hold = None;
-                        let due = idle_due(&auth_state, group_id, me, &idle_state.seen, timeout, now, &timing);
+                        let due = idle_due(&auth_state, group_id, me, &idle_state.seen, timeout, now, offset, &timing);
                         if !due.is_empty() {
                             let targets: Vec<MemberId> = due.iter().map(|d| d.member).collect();
                             match remove_members_live(&config, &data_dir, &identity, &key, &mut auth_state, &mut pending_rotations, &targets, epoch_floor).await {
@@ -1158,7 +1199,7 @@ async fn sync_loop(
                 }
                 // An invite or a revocation may have changed who's in.
                 access.set_members(&config.id, member_ids(&auth_state, group_id), &auth_state.departed(group_id)).await;
-                idle_state.seen.sync_members(&member_ids(&auth_state, group_id), Utc::now().timestamp());
+                idle_state.seen.sync_members(&member_ids(&auth_state, group_id), skew::wall_now());
             }
             item = sub.next() => {
                 let Some(item) = item else { break Ok(()) };
@@ -1188,7 +1229,7 @@ async fn sync_loop(
                                 access.set_members(&config.id, member_ids(&auth_state, group_id), &auth_state.departed(group_id)).await;
                                 // Authoring an op is activity; counted when the
                                 // op is first applied here.
-                                let now = Utc::now().timestamp();
+                                let now = skew::wall_now();
                                 let authors: Vec<MemberId> = auth_state.ops()[before..].iter().map(|op| op.author).collect();
                                 idle_state.seen.sync_members(&member_ids(&auth_state, group_id), now);
                                 for a in authors {
@@ -1205,8 +1246,14 @@ async fn sync_loop(
                         if p.sender == me {
                             continue;
                         }
-                        let now = Utc::now().timestamp();
-                        match p.verify(&auth_state, group_id, now) {
+                        let now = skew::wall_now();
+                        // A member's signed send time is a clock sample
+                        // (`skew.rs`), even one too far ahead to count as
+                        // activity: that is how a slow clock here shows.
+                        let checked = p.verify_sender(&auth_state, group_id).map(|()| {
+                            idle_state.clock.record(p.sender, p.sent_at, idle_state.started.elapsed());
+                        }).and_then(|()| p.check_sent_at(now));
+                        match checked {
                             Ok(()) => {
                                 p.apply(&mut idle_state.seen, &auth_state, group_id, now);
                                 fresh_view = true;
@@ -1259,7 +1306,7 @@ async fn sync_loop(
                 }
                 // A signed announce is activity, at the version's time.
                 if let Ok(signer) = MemberId::from_hex(&ann.provider) {
-                    let now = Utc::now().timestamp();
+                    let now = skew::wall_now();
                     idle_state.seen.observe(signer, ann.timestamp.timestamp(), now);
                 }
                 if refused.contains(&ann.manifest) {
@@ -1532,11 +1579,21 @@ async fn handle_share_command(
             let _ = reply.send(Ok(rows));
             AfterCommand::Continue
         }
+        ShareCommand::Clock { reply } => {
+            let group_id = auth::group_id_for(&config.id);
+            let me = MemberId(*identity.verifying_key().as_bytes());
+            let _ = reply.send(Ok(idle_state.clock_estimate(auth_state, group_id, me)));
+            AfterCommand::Continue
+        }
         ShareCommand::Prune {
             idle: limit,
             members,
+            ignore_clock,
             reply,
         } => {
+            let group_id = auth::group_id_for(&config.id);
+            let me = MemberId(*identity.verifying_key().as_bytes());
+            let clock = idle_state.clock_estimate(auth_state, group_id, me);
             let result = handle_prune(
                 config,
                 data_dir,
@@ -1547,6 +1604,11 @@ async fn handle_share_command(
                 &idle_state.seen,
                 limit,
                 &members,
+                PruneClock {
+                    estimate: clock,
+                    ignore: ignore_clock,
+                    now: skew::wall_now(),
+                },
                 epoch_floor,
             )
             .await;
@@ -1762,6 +1824,9 @@ fn reply_while_leaving(cmd: ShareCommand, share_id: &str) -> bool {
             let _ = reply.send(Err(leaving()));
         }
         ShareCommand::Activity { reply } => {
+            let _ = reply.send(Err(leaving()));
+        }
+        ShareCommand::Clock { reply } => {
             let _ = reply.send(Err(leaving()));
         }
         ShareCommand::Members { reply } => {
@@ -2021,7 +2086,10 @@ async fn handle_rotate_key(
 }
 
 /// Members this node removes now for being idle: the designated Owner at
-/// the timeout, any other Owner a grace period later (`idle::limit_for`).
+/// the timeout, any other Owner a grace period later (`idle::limit_for`),
+/// each idle by this node's clock (`now`) and by the other members'
+/// (`now + offset`, `idle::idle_by_both_clocks`).
+#[allow(clippy::too_many_arguments)]
 fn idle_due(
     auth_state: &AuthState,
     group_id: MemberId,
@@ -2029,12 +2097,13 @@ fn idle_due(
     seen: &LastSeen,
     timeout: u64,
     now: i64,
+    offset: i64,
     timing: &Timing,
 ) -> Vec<idle::Idle> {
     let designated = auth_state.designated_owner(group_id) == Some(me);
     let limit = idle::limit_for(timeout, designated, timing);
     let rows = idle::activity(auth_state.members(group_id), seen);
-    idle::idle_members(&rows, me, limit, now)
+    idle::idle_by_both_clocks(&rows, me, limit, now, offset)
 }
 
 /// Remove `targets` in one batch, as `share-prune` and the idle timeout
@@ -2154,9 +2223,22 @@ async fn remove_members_live(
     }
 }
 
+/// How `share-prune` treats this node's clock.
+#[derive(Debug, Clone, Copy)]
+struct PruneClock {
+    estimate: Estimate,
+    /// `--ignore-clock`: go ahead even if the clock looks wrong.
+    ignore: bool,
+    /// This node's wall clock.
+    now: i64,
+}
+
 /// `share-prune`: remove `members` in one batch if each is still idle for
 /// longer than `limit` seconds in this node's view (Owners and this node
 /// never are). The CLI listed them from the same view and asked first.
+/// With a skewed clock, or too few members online to check it, it
+/// refuses unless told to ignore the clock; with the clock in step, each
+/// member must be idle by both clocks.
 #[allow(clippy::too_many_arguments)]
 async fn handle_prune(
     config: &ShareConfig,
@@ -2168,14 +2250,45 @@ async fn handle_prune(
     seen: &LastSeen,
     limit: u64,
     members: &[MemberId],
+    clock: PruneClock,
     epoch_floor: u64,
 ) -> Result<u64> {
     let group_id = auth::group_id_for(&config.id);
     auth_state.require_owner(group_id, identity)?;
     let me = MemberId(*identity.verifying_key().as_bytes());
-    let now = Utc::now().timestamp();
+    let now = clock.now;
     let rows = idle::activity(auth_state.members(group_id), seen);
-    let due = idle::idle_members(&rows, me, limit, now);
+    let due = match clock.estimate {
+        Estimate::Within { offset, .. } => idle::idle_by_both_clocks(&rows, me, limit, now, offset),
+        Estimate::Skewed { offset, .. } if !clock.ignore => {
+            return Err(anyhow!(
+                "by the other members' clocks this node's clock is {} theirs \
+                 (more than {} minutes); nothing removed. Fix the clock, or run \
+                 share-prune with --yes --ignore-clock",
+                skew::describe_offset(offset),
+                skew::CLOCK_TOLERANCE_SECS / 60
+            ));
+        }
+        Estimate::TooFew { peers, need } if !clock.ignore => {
+            return Err(anyhow!(
+                "this node's clock can't be checked: {peers} of the {need} other members \
+                 needed are online. It reads {}; nothing removed. Check the clock, then run \
+                 share-prune with --yes --ignore-clock",
+                lastseen::describe_time(Some(now))
+            ));
+        }
+        Estimate::Skewed { offset, .. } => {
+            tracing::warn!(share_id = %config.id, offset_secs = offset,
+                "share-prune --ignore-clock: pruning by this node's clock, which the other members' say is {} theirs",
+                skew::describe_offset(offset));
+            idle::idle_members(&rows, me, limit, now)
+        }
+        Estimate::TooFew { .. } => {
+            tracing::warn!(share_id = %config.id,
+                "share-prune --ignore-clock: too few members online to check this node's clock; pruning by it");
+            idle::idle_members(&rows, me, limit, now)
+        }
+    };
     for m in members {
         if !due.iter().any(|d| d.member == *m) {
             return Err(anyhow!(
@@ -4288,7 +4401,7 @@ mod tests {
         let mut seen = seen_with(&all, now - 400 * 86_400);
         seen.observe(me_of(&reader), now - timeout as i64 - 3600, now);
         let due = |m, seen: &LastSeen| -> Vec<MemberId> {
-            idle_due(&auth_state, group, m, seen, timeout, now, &t)
+            idle_due(&auth_state, group, m, seen, timeout, now, 0, &t)
                 .into_iter()
                 .map(|d| d.member)
                 .collect()
@@ -4333,6 +4446,10 @@ mod tests {
             current_epoch: current,
             required_epoch: required,
             rotation_buffered: false,
+            clock: Estimate::Within {
+                offset: 0,
+                peers: 2,
+            },
         };
 
         // r1 leaves: epoch 2 is needed and nobody has minted it yet.
@@ -4447,6 +4564,7 @@ mod tests {
             &seen,
             limit,
             &[me_of(&active), me_of(&gone)],
+            in_step(now),
             0,
         )
         .await
@@ -4464,6 +4582,7 @@ mod tests {
             &seen,
             limit,
             &[me_of(&gone)],
+            in_step(now),
             0,
         )
         .await
@@ -4471,5 +4590,198 @@ mod tests {
         assert_eq!(epoch, 2);
         assert!(!auth_state.is_member(group, me_of(&gone)));
         assert!(auth_state.is_member(group, me_of(&active)));
+    }
+
+    fn in_step(now: i64) -> PruneClock {
+        PruneClock {
+            estimate: Estimate::Within {
+                offset: 0,
+                peers: 2,
+            },
+            ignore: false,
+            now,
+        }
+    }
+
+    /// An Owner whose clock runs a year fast sees every member as idle by
+    /// its own clock. The members' presence messages say its clock is
+    /// wrong, so it removes nobody, by the idle timeout or share-prune
+    /// (unless told to ignore the clock); with the clock right, only the
+    /// member that really is idle goes.
+    #[tokio::test]
+    async fn a_fast_clock_owner_removes_nobody() {
+        let (td, config, identity, mut auth_state, key) = bootstrap("idle-fast-clock");
+        let group = group_id_for(&config.id);
+        let (writer, r1, r2) = (
+            SigningKey::generate(),
+            SigningKey::generate(),
+            SigningKey::generate(),
+        );
+        add(&mut auth_state, &identity, group, &writer, AuthRole::Writer);
+        add(&mut auth_state, &identity, group, &r1, AuthRole::Reader);
+        add(&mut auth_state, &identity, group, &r2, AuthRole::Reader);
+        let me = me_of(&identity);
+        let t = settings::PRODUCTION;
+        let timeout = 30 * settings::DAY;
+        let real = 1_800_000_000i64;
+        let fast = real + 365 * 86_400;
+        let all = member_ids(&auth_state, group);
+        let others: Vec<MemberId> = all.iter().copied().filter(|m| *m != me).collect();
+
+        // Everyone was added long ago; the writer and r1 are online now,
+        // r2 was last seen 90 days ago (real time).
+        let mut seen = seen_with(&all, real - 400 * 86_400);
+        seen.observe(me_of(&writer), real - 60, fast);
+        seen.observe(me_of(&r1), real - 60, fast);
+        seen.observe(me_of(&r2), real - 90 * 86_400, fast);
+
+        // Their presence messages, signed at the real time, arrive 1000 s
+        // into this run (monotonic).
+        let mono = Duration::from_secs(1000);
+        let mut samples = ClockSamples::default();
+        for k in [&writer, &r1] {
+            let p = Presence::sign(k, group, real, vec![]);
+            p.verify_sender(&auth_state, group).unwrap();
+            samples.record(p.sender, p.sent_at, mono);
+        }
+        // A stranger's presence never gets this far.
+        let stranger = Presence::sign(&SigningKey::generate(), group, fast, vec![]);
+        assert!(stranger.verify_sender(&auth_state, group).is_err());
+
+        // By its own clock all three members look idle.
+        assert_eq!(
+            idle_due(&auth_state, group, me, &seen, timeout, fast, 0, &t).len(),
+            3
+        );
+
+        let estimate = samples.estimate(&others, fast, mono);
+        assert_eq!(
+            estimate,
+            Estimate::Skewed {
+                offset: -365 * 86_400,
+                peers: 2
+            }
+        );
+        let situation = |clock| idle::Situation {
+            timeout: Some(timeout),
+            is_owner: true,
+            uptime: Duration::from_secs(3600),
+            away: None,
+            fresh_view: true,
+            current_epoch: 1,
+            required_epoch: 1,
+            rotation_buffered: false,
+            clock,
+        };
+        assert_eq!(
+            idle::may_enforce(&situation(estimate), &t),
+            Err(idle::Hold::ClockSkewed)
+        );
+        // With only the writer's sample, three others need two: unchecked.
+        let mut one = ClockSamples::default();
+        one.record(me_of(&writer), real, mono);
+        assert_eq!(
+            idle::may_enforce(&situation(one.estimate(&others, fast, mono)), &t),
+            Err(idle::Hold::ClockUnchecked)
+        );
+
+        // share-prune refuses too, before anything is signed.
+        let ops = auth_state.ops().len();
+        let mut pending = Vec::new();
+        let skewed = PruneClock {
+            estimate,
+            ignore: false,
+            now: fast,
+        };
+        let err = handle_prune(
+            &config,
+            td.path(),
+            &identity,
+            &key,
+            &mut auth_state,
+            &mut pending,
+            &seen,
+            timeout,
+            &[me_of(&r2)],
+            skewed,
+            0,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("ahead of") && err.contains("--ignore-clock"),
+            "{err}"
+        );
+        assert_eq!(auth_state.ops().len(), ops, "nothing signed");
+        assert!(pending.is_empty());
+        // So does a clock it can't check.
+        let err = handle_prune(
+            &config,
+            td.path(),
+            &identity,
+            &key,
+            &mut auth_state,
+            &mut pending,
+            &seen,
+            timeout,
+            &[me_of(&r2)],
+            PruneClock {
+                estimate: Estimate::TooFew { peers: 1, need: 2 },
+                ignore: false,
+                now: real,
+            },
+            0,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("can't be checked") && err.contains("--ignore-clock"),
+            "{err}"
+        );
+        assert_eq!(auth_state.ops().len(), ops, "nothing signed");
+
+        // With the clock right, only r2 is due, by both clocks.
+        let right = samples.estimate(&others, real, mono);
+        assert_eq!(right.offset(), Some(0));
+        let enforce = idle::may_enforce(&situation(right), &t).unwrap();
+        let due: Vec<MemberId> = idle_due(
+            &auth_state,
+            group,
+            me,
+            &seen,
+            enforce.timeout,
+            real,
+            enforce.offset,
+            &t,
+        )
+        .into_iter()
+        .map(|d| d.member)
+        .collect();
+        assert_eq!(due, vec![me_of(&r2)]);
+
+        // share-prune --yes --ignore-clock goes ahead on the local clock.
+        let epoch = handle_prune(
+            &config,
+            td.path(),
+            &identity,
+            &key,
+            &mut auth_state,
+            &mut pending,
+            &seen,
+            timeout,
+            &[me_of(&r2)],
+            PruneClock {
+                ignore: true,
+                ..skewed
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(epoch, 2);
+        assert!(!auth_state.is_member(group, me_of(&r2)));
+        assert!(auth_state.is_member(group, me_of(&r1)));
     }
 }

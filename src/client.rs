@@ -122,9 +122,28 @@ impl DaemonClient {
             .map_err(map_call_err)
     }
 
-    pub async fn share_prune(&self, id: &str, idle_secs: u64, members: Vec<String>) -> Result<u64> {
+    /// `ignore_clock`: go ahead even if this node's clock looks wrong.
+    pub async fn share_prune(
+        &self,
+        id: &str,
+        idle_secs: u64,
+        members: Vec<String>,
+        ignore_clock: bool,
+    ) -> Result<u64> {
+        let method = if ignore_clock {
+            "SharePruneIgnoringClock"
+        } else {
+            "SharePrune"
+        };
         self.proxy
-            .call("SharePrune", &(id, idle_secs, members))
+            .call(method, &(id, idle_secs, members))
+            .await
+            .map_err(map_call_err)
+    }
+
+    pub async fn share_clock(&self, id: &str) -> Result<crate::skew::WireEstimate> {
+        self.proxy
+            .call("ShareClock", &(id,))
             .await
             .map_err(map_call_err)
     }
