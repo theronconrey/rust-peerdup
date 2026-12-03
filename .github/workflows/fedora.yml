@@ -52,6 +52,11 @@ jobs:
           # RPM is built without this feature.
           cargo build --locked --features idle-test-hooks
           cp target/debug/rust-peerdup /tmp/rust-peerdup-idle-hooks
+          # The same for tests/e2e-topics.sh, whose hook logs every gossip
+          # message a share receives.
+          cargo clippy --locked --all-targets --features topic-test-hooks -- -D warnings
+          cargo build --locked --features topic-test-hooks
+          cp target/debug/rust-peerdup /tmp/rust-peerdup-topic-hooks
 
       - name: Spec and Cargo.toml agree on the version
         run: |
@@ -97,6 +102,9 @@ jobs:
           # Idle members are removed by the Owner. Needs the test build:
           # the installed binary has no test timing (checked below).
           tests/e2e-idle.sh /tmp/rust-peerdup-idle-hooks
+          # A revoked node that stays connected through another share hears
+          # nothing of the share's content (epoch topics). Test build too.
+          tests/e2e-topics.sh /tmp/rust-peerdup-topic-hooks
           # Linked against Fedora's SQLite, not a bundled copy.
           ldd /usr/bin/rust-peerdup | grep -q libsqlite3
           cd /

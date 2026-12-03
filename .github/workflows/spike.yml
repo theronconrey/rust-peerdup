@@ -61,7 +61,7 @@ jobs:
         run: |
           cargo fmt --check
           cargo clippy --locked --all-targets --message-format=short -- -D warnings
-          cargo clippy --locked --all-targets --features idle-test-hooks --message-format=short -- -D warnings
+          cargo clippy --locked --all-targets --features idle-test-hooks,topic-test-hooks --message-format=short -- -D warnings
           cargo test --locked
 
       - name: Two daemons sync a share (e2e)
@@ -75,8 +75,13 @@ jobs:
           # which the RPM never has. The artifact below stays the plain build.
           cargo build --locked --features idle-test-hooks
           cp target/debug/rust-peerdup /tmp/rust-peerdup-idle-hooks
-          cargo build --locked
           tests/e2e-idle.sh /tmp/rust-peerdup-idle-hooks
+          # Epoch topics: B's log must show what it receives, which needs
+          # the test-only hook (never in the RPM).
+          cargo build --locked --features topic-test-hooks
+          cp target/debug/rust-peerdup /tmp/rust-peerdup-topic-hooks
+          cargo build --locked
+          tests/e2e-topics.sh /tmp/rust-peerdup-topic-hooks
 
       - uses: actions/upload-artifact@v7
         with:
