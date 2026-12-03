@@ -12,11 +12,12 @@
 #      name, it had X's id and topic).
 #   2. X's files reach B; Y's reach B and C.
 #   3. A revokes B from Y while everything runs. B is still a member of
-#      X, so A keeps its connection, and B can still hear Y's announces
-#      over it (iroh-gossip has no per-topic gate; INTEGRATION_NOTES.md,
-#      "Members-only connections"). When B asks A for Y's new version, A's
-#      blob gate refuses it: B isn't a member of Y. Y's new file reaches
-#      C, never B; X still syncs with B.
+#      X, so A keeps its connection (iroh-gossip has no per-topic gate;
+#      INTEGRATION_NOTES.md, "Members-only connections"), but Y's content
+#      now travels on the new key's topic, which B can't name ("Epoch
+#      topics"): B never hears of Y's new version, which reaches C. X
+#      still syncs with B. (A's blob gate would refuse B anyway; that has
+#      unit tests in access.rs.)
 #   4. A revokes B from X too. B is in none of A's shares now, so A
 #      closes B's live connections at once (logged, with how many), and B
 #      gets no gossip after that: A's next edit to X never reaches B, and
@@ -155,15 +156,16 @@ z_hears_a() { exists c-z x.txt || exists c-z y.txt || [ "$(count c "received rem
 never "anything of A's shares reaches C's own photos share" z_hears_a
 
 info "A revokes B from Y while it runs (over D-Bus)"
+heard_y_before="$(count b "received remote announce" "$Y")"
 viabus share-revoke "$Y" "$pub_b" >/dev/null || fail "revoking B from Y over D-Bus failed"
 viabus share-members "$Y" | grep -q "$pub_b" && fail "B is still a member of Y"
 ok "B is no longer a member of Y"
 echo "y after revoking B" > "$(root a-y)/y2.txt"
 wait_for "Y's new file reaches C" has c-y "y after revoking B" y2.txt
-gate_refused_b() { [ "$(count a "refused a blob request: not a member of the share it belongs to" "node=$pub_b")" -gt 0 ]; }
-wait_for "A's blob gate refuses B's requests for Y's blobs" gate_refused_b
-lines a "refused a blob request" "node=$pub_b" | head -1 | cut -c1-220 | sed 's/^/    /'
-never "Y's new file reaches B" exists b-y y2.txt
+a_moved_y() { [ "$(count a "moved the share's gossip to the new key's content topic" "$Y")" -gt 0 ]; }
+wait_for "A moves Y to the new key's content topic" a_moved_y
+b_heard_y() { exists b-y y2.txt || [ "$(count b "received remote announce" "$Y")" -gt "$heard_y_before" ]; }
+never "B hears of Y's new version" b_heard_y
 a_cut_b() { [ "$(count a "no longer a member of any share" "node=$pub_b")" -gt 0 ]; }
 a_cut_b && fail "A cut B off although B is still a member of X"
 ok "A kept B's connection: B is still a member of X"

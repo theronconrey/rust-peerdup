@@ -13,8 +13,10 @@
 //! - `auth.log` (0600): our signed `Remove` and the ops it depends on, so
 //!   a member that missed some of them can still apply it.
 //!
-//! The daemon joins the topic and sends those ops every announce tick,
-//! and nothing else, until a member's members-only gate tells it, over an
+//! The daemon joins the share's topics and sends those ops every announce
+//! tick, and nothing else: all of them on the content topic of the epoch it
+//! left in (recorded here, since the keys are gone), and only its own
+//! `Remove` on the lobby (`topics.rs`), until a member's members-only gate tells it, over an
 //! authenticated connection, that it no longer lists this node in the
 //! share (`access::removal_notices`). Then the tombstone is deleted. There
 //! is no timer: it survives restarts and waits as long as it takes.
@@ -22,6 +24,7 @@
 use crate::auth::{self, AuthState, MemberId};
 use crate::data_dir;
 use crate::share::{self, ShareConfig};
+use crate::topics::{self, TopicId};
 use anyhow::{anyhow, Context, Result};
 use p2panda_net::iroh_endpoint::EndpointAddr;
 use serde::{Deserialize, Serialize};
@@ -35,6 +38,11 @@ pub struct Tombstone {
     pub members: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap: Option<EndpointAddr>,
+    /// The content topic of the key epoch current when we left
+    /// (`topics::content_topic`): where the members were. `None` in a
+    /// tombstone from before epoch topics; it then sends on the lobby only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_topic: Option<TopicId>,
 }
 
 impl Tombstone {
@@ -81,6 +89,12 @@ pub fn create(
             .map(|(m, _)| m.to_hex())
             .collect(),
         bootstrap: crate::bootstrap::load_share_bootstrap(data_dir, &config.id),
+        content_topic: if crate::crypto::has_keyring(data_dir, &config.id) {
+            let ring = crate::crypto::load_or_create_keyring(data_dir, &config.id)?;
+            Some(topics::content_topic(&config.topic, ring.current_key()))
+        } else {
+            None
+        },
     };
     let final_dir = dir(data_dir, &config.id);
     let tmp = root(data_dir).join(format!("{}.tmp", config.id));
@@ -174,10 +188,13 @@ mod tests {
             .unwrap();
 
         assert!(!exists(&dd, &config.id));
+        let ring = crate::crypto::load_or_create_keyring(&dd, &config.id).unwrap();
+        let content = topics::content_topic(&config.topic, ring.current_key());
         create(&dd, &config, &state, me_of(&bob)).unwrap();
         assert!(exists(&dd, &config.id));
         let (tomb, ops) = load(&dd, &config.id).unwrap();
         assert_eq!(tomb.share.topic, config.topic);
+        assert_eq!(tomb.content_topic, Some(content));
         assert_eq!(tomb.share.root_path, config.root_path);
         let mut members = tomb.member_ids();
         members.sort();

@@ -286,6 +286,16 @@ impl AuthState {
         &self.ops
     }
 
+    /// A state for `group` with `ops` applied in order (tests).
+    #[cfg(test)]
+    pub fn from_ops(group: MemberId, ops: &[SignedOp]) -> Result<Self> {
+        let mut state = Self::empty_for(group);
+        for op in ops {
+            state.apply_remote(op.clone())?;
+        }
+        Ok(state)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
     }
@@ -392,10 +402,46 @@ impl AuthState {
     /// `id` and every op it depends on, directly or not, in the order they
     /// were applied here: what a peer needs to apply `id`.
     pub fn causal_past(&self, id: OpId) -> Vec<SignedOp> {
+        self.causal_past_of(vec![id])
+    }
+
+    /// The ops that make `member` an Owner, with their causal past: every
+    /// applied `Create`, `Add` or `Promote` giving it manage access, and
+    /// what they depend on. Empty if it isn't a current Owner. This is
+    /// what a rotator sends on a share's lobby topic (`topics.rs`), the
+    /// minimum a member that missed those ops needs to accept its
+    /// rotation (`rotation::verify_and_decrypt` checks the rotator is an
+    /// Owner). Nothing authored after the last grant is in it.
+    pub fn owner_grant_past(&self, group_id: MemberId, member: MemberId) -> Vec<SignedOp> {
+        if self.role_of(group_id, member) != Some(AuthRole::Owner) {
+            return Vec::new();
+        }
+        let is_owner_of = |m: &GroupMember<MemberId>, a: &Access<()>| {
+            matches!(m, GroupMember::Individual(x) if *x == member)
+                && matches!(a.level, AccessLevel::Manage)
+        };
+        let grants: Vec<OpId> = self
+            .ops
+            .iter()
+            .filter(|op| match &op.payload.action {
+                GroupAction::Create { initial_members } => {
+                    initial_members.iter().any(|(m, a)| is_owner_of(m, a))
+                }
+                GroupAction::Add { member: m, access }
+                | GroupAction::Promote { member: m, access } => is_owner_of(m, access),
+                _ => false,
+            })
+            .map(|op| op.id())
+            .collect();
+        self.causal_past_of(grants)
+    }
+
+    /// `ids` and everything they depend on, in applied order.
+    fn causal_past_of(&self, ids: Vec<OpId>) -> Vec<SignedOp> {
         let by_id: std::collections::HashMap<OpId, &SignedOp> =
             self.ops.iter().map(|op| (op.id(), op)).collect();
         let mut wanted: HashSet<OpId> = HashSet::new();
-        let mut todo = vec![id];
+        let mut todo = ids;
         while let Some(next) = todo.pop() {
             if !wanted.insert(next) {
                 continue;

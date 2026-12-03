@@ -14,6 +14,7 @@ use crate::share_state::{self, PersistedState};
 use crate::skew::{self, ClockSamples, Estimate};
 use crate::ticket::{self, Ticket, TICKET_VERSION};
 use crate::tombstone::{self, Tombstone};
+use crate::topics::{self, Drain, Heard};
 use crate::transfer::{self, BlobCache, FileHash, Transfer, PEERDUP_DIR_NAME};
 use crate::wire::{self, ShareMsg};
 use anyhow::{anyhow, Context, Result};
@@ -332,6 +333,90 @@ async fn seed_address_book(
     }
 }
 
+/// What a share's topic readers pass to its loop: where it was heard, and
+/// the payload, or `None` once the topic has closed.
+type HeardMsg = (Heard, Option<Vec<u8>>);
+
+/// A task that reads one gossip subscription into the share loop's
+/// channel. Aborted on drop, which drops the subscription with it.
+struct Reader(tokio::task::JoinHandle<()>);
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Read `sub` (labelled `heard`) into `tx` until it ends. p2panda-net
+/// closes a topic nobody reads, so every topic a share holds has one.
+fn read_topic(
+    mut sub: p2panda_net::gossip::GossipSubscription,
+    heard: Heard,
+    tx: mpsc::Sender<HeardMsg>,
+) -> Reader {
+    Reader(tokio::spawn(async move {
+        loop {
+            match sub.next().await {
+                Some(Ok(bytes)) => {
+                    if tx.send((heard, Some(bytes))).await.is_err() {
+                        return;
+                    }
+                }
+                Some(Err(e)) => tracing::debug!(error = %e, %heard, "gossip lag"),
+                None => {
+                    let _ = tx.send((heard, None)).await;
+                    return;
+                }
+            }
+        }
+    }))
+}
+
+/// The content topic a share loop is on: the epoch, the handle it
+/// publishes with, and its reader.
+struct ContentTopic {
+    epoch: u64,
+    handle: GossipHandle,
+    _reader: Reader,
+}
+
+/// Join the content topic of `epoch` (whose key is `key`): register the
+/// current members' interest in it, so gossip knows whom to join, and
+/// start reading it. The revoked are not members, so they are never
+/// registered; they can't derive the topic either.
+#[allow(clippy::too_many_arguments)]
+async fn join_content(
+    gossip: &Gossip,
+    address_book: &AddressBook,
+    data_dir: &Path,
+    config: &ShareConfig,
+    auth_state: &AuthState,
+    me_hex: &str,
+    epoch: u64,
+    key: &crypto::Key,
+    tx: &mpsc::Sender<HeardMsg>,
+) -> Result<ContentTopic> {
+    let topic = Topic::from(topics::content_topic(&config.topic, key).0);
+    let group_id = auth::group_id_for(&config.id);
+    seed_address_book(
+        address_book,
+        data_dir,
+        &config.id,
+        topic,
+        auth_state,
+        group_id,
+        me_hex,
+    )
+    .await;
+    let handle = gossip.stream(topic).await?;
+    let reader = read_topic(handle.subscribe(), Heard::Content { epoch }, tx.clone());
+    Ok(ContentTopic {
+        epoch,
+        handle,
+        _reader: reader,
+    })
+}
+
 /// A share's auth state, or why the share can't run: its `auth.log` no
 /// longer replays (an older version wrote an op this one refuses, such as
 /// the only Owner's self-removal, or the file is damaged), or it is empty.
@@ -391,15 +476,13 @@ pub async fn spawn_tombstone_task(
         access
             .set_members(&tomb.share.id, tomb.member_ids(), &[])
             .await;
-        let topic = Topic::from(tomb.share.topic.gossip_topic());
-        seed_tombstone_addresses(&address_book, &tomb, topic).await;
-        let handle = gossip.stream(topic).await?;
+        seed_tombstone_addresses(&address_book, &tomb).await;
         tombstone_loop(
             &tomb,
             &ops,
             &gossip,
-            topic,
-            handle,
+            None,
+            None,
             &access,
             &shares,
             &data_dir,
@@ -413,8 +496,12 @@ pub async fn spawn_tombstone_task(
 }
 
 /// The tombstone's peers: the inviter's address and every member's
-/// interest in the topic.
-async fn seed_tombstone_addresses(address_book: &AddressBook, tomb: &Tombstone, topic: Topic) {
+/// interest in the lobby and in the content topic we left from.
+async fn seed_tombstone_addresses(address_book: &AddressBook, tomb: &Tombstone) {
+    let mut topics = vec![Topic::from(tomb.share.topic.gossip_topic())];
+    if let Some(t) = tomb.content_topic {
+        topics.push(Topic::from(t.0));
+    }
     if let Some(addr) = tomb.bootstrap.clone() {
         if let Err(e) = address_book
             .insert_node_info(NodeInfo::from(addr).bootstrap())
@@ -427,8 +514,10 @@ async fn seed_tombstone_addresses(address_book: &AddressBook, tomb: &Tombstone, 
         let Ok(node_id) = p2panda_core::VerifyingKey::from_bytes(&member.0) else {
             continue;
         };
-        if let Err(e) = address_book.add_topic(node_id, topic).await {
-            tracing::warn!(error = ?e, share_id = %tomb.share.id, "could not register a member's topic");
+        for topic in &topics {
+            if let Err(e) = address_book.add_topic(node_id, *topic).await {
+                tracing::warn!(error = ?e, share_id = %tomb.share.id, "could not register a member's topic");
+            }
         }
     }
 }
@@ -692,14 +781,16 @@ async fn run_share(
     pending_rotations: Vec<SignedRotation>,
     cmd_rx: mpsc::Receiver<ShareCommand>,
 ) -> Result<()> {
-    // Derived from the share's topic secret (never logged), or for a
-    // share made before ticket v4 from its topic string.
+    // The share's lobby (`topics.rs`): derived from its topic secret
+    // (never logged), or for a share made before ticket v4 from its topic
+    // string. Content travels on per-epoch topics derived from the keys.
     let topic = Topic::from(config.topic.gossip_topic());
     if config.topic.is_legacy() {
         tracing::warn!(
             share_id = %config.id,
-            "this share was made before random topics: its gossip topic derives from its \
-             name, which others can guess; re-create it with share-add to get a random one"
+            "this share was made before random topics: its lobby topic derives from its \
+             name, which others can guess (its content topics derive from its keys); \
+             re-create it with share-add to get a random one"
         );
     }
     tracing::info!(
@@ -780,14 +871,13 @@ async fn sync_loop(
         access.drop_blobs(&config.id);
         let (tomb, ops) = tombstone::load(&data_dir, &config.id)?;
         access.set_members(&config.id, tomb.member_ids(), &[]).await;
-        seed_tombstone_addresses(&address_book, &tomb, topic).await;
-        let handle = gossip.stream(topic).await?;
+        seed_tombstone_addresses(&address_book, &tomb).await;
         return tombstone_loop(
             &tomb,
             &ops,
             &gossip,
-            topic,
-            handle,
+            None,
+            None,
             &access,
             &shares,
             &data_dir,
@@ -814,10 +904,37 @@ async fn sync_loop(
             &auth_state.departed(group_id),
         )
         .await;
-    let topic_handle = gossip.stream(topic).await?;
+    // Two kinds of topic (`topics.rs`): the lobby, which anyone who ever
+    // held a ticket can name, carries only key rotations and the auth ops
+    // needed to check them; everything else goes on the current epoch's
+    // content topic. Every topic is read by a task into `heard_rx`.
+    let (heard_tx, mut heard_rx) = mpsc::channel::<HeardMsg>(256);
+    let lobby = gossip.stream(topic).await?;
+    let _lobby_reader = read_topic(lobby.subscribe(), Heard::Lobby, heard_tx.clone());
+    let mut content = {
+        let (epoch, k) = {
+            let ring = key.read().await;
+            (ring.current_epoch(), *ring.current_key())
+        };
+        join_content(
+            &gossip,
+            &address_book,
+            &data_dir,
+            &config,
+            &auth_state,
+            &peer_id_hex,
+            epoch,
+            &k,
+            &heard_tx,
+        )
+        .await?
+    };
+    // The previous epoch's content topic, read (never written) for a
+    // short drain window after a move.
+    let mut draining: Option<(ContentTopic, Drain)> = None;
+    let mut told_lobby = false;
     let me = MemberId(*identity.verifying_key().as_bytes());
-    let mut sub = topic_handle.subscribe();
-    tracing::info!(share_id = %config.id, root = %root.display(), "sync started");
+    tracing::info!(share_id = %config.id, root = %root.display(), epoch = content.epoch, "sync started");
 
     // The idle timeout (`idle.rs`): the share's settings, the last-seen
     // times, how long this node was away, and when this run started.
@@ -890,7 +1007,7 @@ async fn sync_loop(
     };
     if let Some(s) = &state {
         publish_sync_announce(
-            &topic_handle,
+            &content.handle,
             s,
             &identity,
             group_id,
@@ -934,6 +1051,48 @@ async fn sync_loop(
     let mut rotate_retry: Option<tokio::time::Instant> = None;
 
     loop {
+        // The keyring has a new epoch (minted here, or a rotation that
+        // arrived): content moves to its topic now, and the previous one
+        // is only read until its drain window ends.
+        let (have_epoch, have_key) = {
+            let ring = key.read().await;
+            (ring.current_epoch(), *ring.current_key())
+        };
+        if have_epoch != content.epoch {
+            match join_content(
+                &gossip,
+                &address_book,
+                &data_dir,
+                &config,
+                &auth_state,
+                &peer_id_hex,
+                have_epoch,
+                &have_key,
+                &heard_tx,
+            )
+            .await
+            {
+                Ok(next) => {
+                    let old = std::mem::replace(&mut content, next);
+                    tracing::info!(share_id = %config.id, from = old.epoch, to = content.epoch,
+                        "moved the share's gossip to the new key's content topic; the old one drains");
+                    // A drain still running for an older epoch ends here.
+                    draining = Some((old, Drain::new(std::time::Instant::now())));
+                    publish_auth_ops(&content.handle, &auth_state, &config.id).await;
+                }
+                Err(e) => tracing::warn!(error = ?e, share_id = %config.id,
+                    "could not join the new key's content topic; retrying"),
+            }
+        }
+        if draining
+            .as_ref()
+            .is_some_and(|(_, d)| d.over(std::time::Instant::now()))
+        {
+            if let Some((old, _)) = draining.take() {
+                tracing::info!(share_id = %config.id, epoch = old.epoch,
+                    "left the previous key's content topic");
+            }
+        }
         // A member left and no key covers it yet: an Owner mints one, the
         // designated rotator at once, the others after a grace period
         // (`auto_rotation`). A revocation's key is minted with its Remove.
@@ -1019,7 +1178,7 @@ async fn sync_loop(
             if let Some(s) = handle_published(
                 outcome,
                 &config.id,
-                &topic_handle,
+                &content.handle,
                 &identity,
                 group_id,
                 &auth_state,
@@ -1048,18 +1207,24 @@ async fn sync_loop(
                     let k = key.read().await;
                     publish_current(&config, &transfer, &root, &data_dir, &peer_id_hex, &k, required, state.as_ref(), &mut cache).await
                 };
-                if let Some(s) = handle_published(outcome, &config.id, &topic_handle, &identity, group_id, &auth_state, required, &mut held_back).await {
+                if let Some(s) = handle_published(outcome, &config.id, &content.handle, &identity, group_id, &auth_state, required, &mut held_back).await {
                     state = Some(s);
                 }
             }
             _ = announce_tick.tick() => {
                 if let Some(s) = &state {
-                    publish_sync_announce(&topic_handle, s, &identity, group_id, &auth_state, required).await;
+                    publish_sync_announce(&content.handle, s, &identity, group_id, &auth_state, required).await;
                 }
-                publish_auth_ops(&topic_handle, &auth_state, &config.id).await;
-                publish_pending_rotations(&topic_handle, &pending_rotations, &config.id).await;
+                publish_auth_ops(&content.handle, &auth_state, &config.id).await;
+                // On the lobby: our rotations, and the ops that make us an
+                // Owner, so a member that missed them can check our
+                // rotations and follow us to the new content topic.
+                if !pending_rotations.is_empty() {
+                    publish_pending_rotations(&lobby, &pending_rotations, &config.id).await;
+                    publish_ops(&lobby, &auth_state.owner_grant_past(group_id, me), &config.id, "lobby auth ops").await;
+                }
                 if let Some(s) = &idle_state.settings {
-                    publish_msg(&topic_handle, ShareMsg::Settings(s.clone()), &config.id, "settings").await;
+                    publish_msg(&content.handle, ShareMsg::Settings(s.clone()), &config.id, "settings").await;
                 }
                 // Members with an open connection through the gate are online.
                 let now = skew::wall_now();
@@ -1072,7 +1237,7 @@ async fn sync_loop(
                 if tick_at >= presence_due {
                     presence_due = tick_at + timing.presence_every;
                     let p = Presence::sign(&identity, group_id, now, idle_state.seen.view(timing.view_granularity));
-                    publish_msg(&topic_handle, ShareMsg::Presence(p), &config.id, "presence").await;
+                    publish_msg(&content.handle, ShareMsg::Presence(p), &config.id, "presence").await;
                 }
                 if tick_at >= save_due {
                     save_due = tick_at + timing.save_every;
@@ -1182,12 +1347,19 @@ async fn sync_loop(
                         drop(fetch.take());
                         access.drop_blobs(&config.id);
                         let (tomb, ops) = tombstone::load(&data_dir, &config.id)?;
+                        // Keep the topics we are on (no leave and re-join);
+                        // the readers stop, the tombstone reads them itself.
+                        let ContentTopic { handle: content_handle, _reader: content_reader, .. } = content;
+                        drop((content_reader, _lobby_reader, draining));
+                        let content_handle = (tomb.content_topic.map(|t| Topic::from(t.0))
+                            == Some(content_handle.topic()))
+                            .then_some(content_handle);
                         return tombstone_loop(
                             &tomb,
                             &ops,
                             &gossip,
-                            topic,
-                            topic_handle,
+                            Some(lobby),
+                            content_handle,
                             &access,
                             &shares,
                             &data_dir,
@@ -1201,11 +1373,15 @@ async fn sync_loop(
                 access.set_members(&config.id, member_ids(&auth_state, group_id), &auth_state.departed(group_id)).await;
                 idle_state.seen.sync_members(&member_ids(&auth_state, group_id), skew::wall_now());
             }
-            item = sub.next() => {
-                let Some(item) = item else { break Ok(()) };
-                let payload = match item {
-                    Ok(p) => p,
-                    Err(e) => { tracing::debug!(error = %e, "gossip lag"); continue; }
+            Some((heard, item)) = heard_rx.recv() => {
+                let Some(payload) = item else {
+                    // The lobby or the current content topic closed: the
+                    // gossip layer is going away. An old topic's reader
+                    // ending is expected.
+                    if heard == Heard::Lobby || heard == (Heard::Content { epoch: content.epoch }) {
+                        break Ok(());
+                    }
+                    continue;
                 };
                 let Some(msg) = wire::decode(&payload) else {
                     match wire::foreign_version(&payload) {
@@ -1215,10 +1391,29 @@ async fn sync_loop(
                                 "a member runs a rust-peerdup with another gossip wire format and can't sync \
                                  with this node; every member must run the same version");
                         }
-                        _ => tracing::debug!(share_id = %config.id, len = payload.len(), "ignoring a message that isn't wire v5"),
+                        _ => tracing::debug!(share_id = %config.id, len = payload.len(), "ignoring a message that isn't wire v6"),
                     }
                     continue;
                 };
+                #[cfg(feature = "topic-test-hooks")]
+                tracing::info!(share_id = %config.id, topic = %heard, kind = topics::kind(&msg),
+                    "test hook: gossip message received");
+                // The lobby carries only rotations and auth ops; anything
+                // else there is from a node that doesn't follow the format.
+                if heard == Heard::Lobby && !topics::lobby_accepts(&msg) {
+                    if !told_lobby {
+                        told_lobby = true;
+                        tracing::warn!(share_id = %config.id, kind = topics::kind(&msg),
+                            "ignored a message on the share's lobby topic, which carries only key \
+                             rotations and auth ops (a member on another rust-peerdup version?)");
+                    }
+                    continue;
+                }
+                if heard == (Heard::Content { epoch: content.epoch }) {
+                    if let Some((_, d)) = draining.as_mut() {
+                        d.saw_new_topic(std::time::Instant::now());
+                    }
+                }
                 let ann = match msg {
                     ShareMsg::Announce(ann) => ann,
                     ShareMsg::AuthOps { ops } => {
@@ -1412,7 +1607,7 @@ async fn sync_loop(
                                 if let Err(e) = cache.save(&data_dir, &config.id) {
                                     tracing::warn!(error = ?e, "could not save blob cache");
                                 }
-                                publish_sync_announce(&topic_handle, &new_state, &identity, group_id, &auth_state, required).await;
+                                publish_sync_announce(&content.handle, &new_state, &identity, group_id, &auth_state, required).await;
                                 state = Some(new_state);
                             }
                             Err(e) => tracing::warn!(error = ?e, share_id = %config.id, "apply_remote failed"),
@@ -1710,21 +1905,39 @@ pub fn drop_share_state(data_dir: &Path, config: &ShareConfig) -> Result<()> {
     Ok(())
 }
 
+/// One of the topics a tombstone sends on: the lobby, and the content
+/// topic of the epoch we left in.
+struct TombTopic {
+    topic: Topic,
+    heard: Heard,
+    handle: GossipHandle,
+    _reader: Reader,
+    /// Send every op here, or only our `Remove` (the lobby).
+    full: bool,
+}
+
 /// A left share's whole life here: send the tombstone's ops every announce
 /// tick, and nothing else (no content, no keys, no answers), until a node
 /// that was a member when we left tells us over an authenticated
 /// connection that it no longer lists us in this share
 /// (`access::removal_notices`). Then delete the tombstone, drop the
-/// share's gate entry and leave the topic (the handle is dropped). No
+/// share's gate entry and leave the topics (the handles are dropped). No
 /// timer: a Shutdown (daemon stopping, `share-remove`) ends it early and
 /// the tombstone stays for the next start.
+///
+/// Topics (`topics.rs`): every op on the content topic of the epoch we
+/// left in, where the members were; only our own `Remove` on the lobby,
+/// for a member that has already moved to a later epoch (it has the rest).
+/// A tombstone from before epoch topics has no content topic and sends
+/// everything on the lobby, as it did. `lobby` and `content` are handles
+/// the share loop already held, so a leave doesn't leave and re-join.
 #[allow(clippy::too_many_arguments)]
 async fn tombstone_loop(
     tomb: &Tombstone,
     ops: &AuthState,
     gossip: &Gossip,
-    topic: Topic,
-    mut topic_handle: GossipHandle,
+    lobby: Option<GossipHandle>,
+    content: Option<GossipHandle>,
     access: &Access,
     shares: &SharesMap,
     data_dir: &Path,
@@ -1740,31 +1953,60 @@ async fn tombstone_loop(
     let mut tick = tokio::time::interval(ANNOUNCE_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut listening = true;
-    // p2panda-net closes a topic nobody reads, so we read it and drop
-    // everything: a tombstone applies nothing.
-    let mut sub = topic_handle.subscribe();
-    let mut sub_open = true;
+    // p2panda-net closes a topic nobody reads, so we read every topic and
+    // drop everything: a tombstone applies nothing.
+    let (tx, mut rx) = mpsc::channel::<HeardMsg>(64);
+    let mut lanes: Vec<TombTopic> = Vec::new();
+    let lobby_topic = Topic::from(tomb.share.topic.gossip_topic());
+    let lobby = match lobby {
+        Some(h) => h,
+        None => gossip.stream(lobby_topic).await?,
+    };
+    lanes.push(TombTopic {
+        topic: lobby_topic,
+        heard: Heard::Lobby,
+        _reader: read_topic(lobby.subscribe(), Heard::Lobby, tx.clone()),
+        handle: lobby,
+        full: tomb.content_topic.is_none(),
+    });
+    if let Some(t) = tomb.content_topic {
+        let topic = Topic::from(t.0);
+        let handle = match content {
+            Some(h) => h,
+            None => gossip.stream(topic).await?,
+        };
+        // The epoch isn't kept; the label is only for logs.
+        let heard = Heard::Content { epoch: 0 };
+        lanes.push(TombTopic {
+            topic,
+            heard,
+            _reader: read_topic(handle.subscribe(), heard, tx.clone()),
+            handle,
+            full: true,
+        });
+    }
+    // Our Remove is the last op of its own causal past.
+    let removal: Vec<SignedOp> = ops.ops().last().cloned().into_iter().collect();
     let confirmed_by = loop {
         tokio::select! {
             // The first tick completes at once.
             _ = tick.tick() => {
-                if !send_tombstone(&topic_handle, ops, id).await {
-                    match gossip.stream(topic).await {
-                        Ok(h) => {
-                            topic_handle = h;
-                            sub = topic_handle.subscribe();
-                            sub_open = true;
-                            tracing::info!(share_id = %id, "joined the share's topic again");
+                for lane in lanes.iter_mut() {
+                    let send: &[SignedOp] = if lane.full { ops.ops() } else { &removal };
+                    if !send_tombstone(&lane.handle, send, id).await {
+                        match gossip.stream(lane.topic).await {
+                            Ok(h) => {
+                                lane._reader = read_topic(h.subscribe(), lane.heard, tx.clone());
+                                lane.handle = h;
+                                tracing::info!(share_id = %id, topic = %lane.heard, "joined the share's topic again");
+                            }
+                            Err(e) => tracing::warn!(error = %e, share_id = %id, topic = %lane.heard,
+                                "could not join the share's topic again"),
                         }
-                        Err(e) => tracing::warn!(error = %e, share_id = %id, "could not join the share's topic again"),
                     }
                 }
             }
-            item = sub.next(), if sub_open => {
-                if item.is_none() {
-                    sub_open = false;
-                }
-            }
+            Some(_) = rx.recv() => {}
             notice = notices.recv(), if listening => match notice {
                 Ok((node, share)) if share == id && members.contains(&node) => break node,
                 Ok(_) | Err(RecvError::Lagged(_)) => {}
@@ -1786,10 +2028,10 @@ async fn tombstone_loop(
     Ok(())
 }
 
-/// Send a tombstone's ops once. `false` if the topic is gone (the caller
-/// joins it again).
-async fn send_tombstone(handle: &GossipHandle, ops: &AuthState, share_id: &str) -> bool {
-    let messages = match wire::auth_ops_messages(ops) {
+/// Send some of a tombstone's ops once. `false` if the topic is gone (the
+/// caller joins it again).
+async fn send_tombstone(handle: &GossipHandle, ops: &[SignedOp], share_id: &str) -> bool {
+    let messages = match wire::ops_messages(ops) {
         Ok(m) => m,
         Err(e) => {
             tracing::warn!(error = %e, share_id, "encoding the tombstone's ops failed");
@@ -3076,8 +3318,9 @@ async fn publish_sync_announce(
     }
 }
 
-/// Publish one message on the share's topic.
+/// Publish one message on the share's content topic.
 async fn publish_msg(handle: &GossipHandle, msg: ShareMsg, share_id: &str, what: &str) {
+    debug_assert_eq!(topics::lane_of(&msg), topics::Lane::Content);
     match wire::encode(msg) {
         Ok(bytes) => {
             if let Err(e) = handle.publish(bytes).await {
@@ -3085,6 +3328,25 @@ async fn publish_msg(handle: &GossipHandle, msg: ShareMsg, share_id: &str, what:
             }
         }
         Err(e) => tracing::warn!(error = %e, share_id, "encoding {what} failed"),
+    }
+}
+
+/// Publish `ops` (some of the auth log) on `handle`'s topic.
+async fn publish_ops(handle: &GossipHandle, ops: &[SignedOp], share_id: &str, what: &str) {
+    if ops.is_empty() {
+        return;
+    }
+    let messages = match wire::ops_messages(ops) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(error = %e, share_id, "encoding {what} failed");
+            return;
+        }
+    };
+    for bytes in messages {
+        if let Err(e) = handle.publish(bytes).await {
+            tracing::warn!(error = %e, share_id, "gossip publish ({what}) failed");
+        }
     }
 }
 

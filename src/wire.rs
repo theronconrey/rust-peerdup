@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-//! Gossip wire format v5.
+//! Gossip wire format v6.
 //!
-//! Every message on a share's gossip topic is
-//! `bincode((v = 5, nonce, ShareMsg))` with `bincode::config::standard()`
+//! Every message on a share's gossip topics is
+//! `bincode((v = 6, nonce, ShareMsg))` with `bincode::config::standard()`
 //! and a decode limit of `MAX_GOSSIP_MESSAGE`. Before v4 the envelope was
 //! JSON, which wrote each bincode-encoded auth op as an array of numbers
 //! (about 700 bytes an op), and p2panda-net 0.8.1 refuses to publish
@@ -19,13 +19,16 @@
 //! - key rotations are split into separately signed chunks
 //!   (`rotation::build_signed_rotation`).
 //!
-//! The first byte is the version, so a v5 peer drops anything else
+//! The first byte is the version, so a v6 peer drops anything else
 //! (including the old JSON, which starts with `{`), and an older peer drops
-//! v5. v5 added `Presence` and `Settings` (the idle timeout); a v5 daemon
-//! reports a message in another version once per share run
+//! v6. v5 added `Presence` and `Settings` (the idle timeout); since v5 a
+//! daemon reports a message in another version once per share run
 //! (`foreign_version`), instead of dropping it silently as v4 did, since
 //! peers on different versions can't sync at all (INTEGRATION_NOTES.md,
-//! "Idle members").
+//! "Idle members"). v6 changed no message: it moved everything but key
+//! rotations to per-epoch content topics (`topics.rs`), so a v5 node would
+//! hear only the lobby; the version bump makes that a clear error on both
+//! sides instead of a silent stall (INTEGRATION_NOTES.md, "Epoch topics").
 
 use crate::announce::Announce;
 use crate::auth::{AuthState, SignedOp};
@@ -36,7 +39,7 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Version byte at the start of every message.
-pub const WIRE_VERSION: u8 = 5;
+pub const WIRE_VERSION: u8 = 6;
 
 /// The gossip layer's maximum message size, set on `GossipConfig`. All
 /// peers must agree on it: a peer with a smaller limit can't receive
@@ -93,7 +96,7 @@ pub fn encode(msg: ShareMsg) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// `None` for anything that isn't a well-formed v5 message.
+/// `None` for anything that isn't a well-formed v6 message.
 pub fn decode(bytes: &[u8]) -> Option<ShareMsg> {
     if bytes.len() > MAX_GOSSIP_MESSAGE || bytes.first() != Some(&WIRE_VERSION) {
         return None;
@@ -102,9 +105,9 @@ pub fn decode(bytes: &[u8]) -> Option<ShareMsg> {
     (env.v == WIRE_VERSION).then_some(env.msg)
 }
 
-/// The version a message that isn't v5 is in, so a peer on another
+/// The version a message that isn't v6 is in, so a peer on another
 /// version can be reported: its first byte, or 3 for the JSON envelope
-/// from before v4. `None` for a v5 message (well-formed or not) and for an
+/// from before v4. `None` for a v6 message (well-formed or not) and for an
 /// empty one.
 pub fn foreign_version(bytes: &[u8]) -> Option<u8> {
     match bytes.first() {
@@ -141,11 +144,12 @@ fn chunk_by_size<T>(items: Vec<T>, budget: usize, size: impl Fn(&T) -> usize) ->
 /// Every auth op we hold, as encoded gossip messages of at most
 /// `CHUNK_BUDGET` of ops each.
 pub fn auth_ops_messages(state: &AuthState) -> Result<Vec<Vec<u8>>> {
-    let ops: Vec<Vec<u8>> = state
-        .ops()
-        .iter()
-        .map(SignedOp::encode)
-        .collect::<Result<_>>()?;
+    ops_messages(state.ops())
+}
+
+/// `ops` as encoded gossip messages of at most `CHUNK_BUDGET` of ops each.
+pub fn ops_messages(ops: &[SignedOp]) -> Result<Vec<Vec<u8>>> {
+    let ops: Vec<Vec<u8>> = ops.iter().map(SignedOp::encode).collect::<Result<_>>()?;
     chunk_by_size(ops, CHUNK_BUDGET, Vec::len)
         .into_iter()
         .map(|ops| encode(ShareMsg::AuthOps { ops }))
@@ -260,7 +264,7 @@ mod tests {
         let mut bytes = encode(ShareMsg::Announce(ann)).unwrap();
         assert!(matches!(decode(&bytes), Some(ShareMsg::Announce(_))));
         assert_eq!(foreign_version(&bytes), None);
-        for old in [3u8, 4] {
+        for old in [3u8, 4, 5] {
             bytes[0] = old;
             assert!(decode(&bytes).is_none());
             assert_eq!(foreign_version(&bytes), Some(old));
