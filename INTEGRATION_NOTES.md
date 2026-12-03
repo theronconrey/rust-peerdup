@@ -182,13 +182,14 @@ The cut is per daemon, not per share. A node revoked from share X that
 is still a member of share Y on the same daemon is closed once, then
 keeps (or re-opens) its connection,
 and because iroh-gossip has no per-topic authorisation, it can stay in
-X's gossip topic over it: it keeps hearing X's announces (manifest
-hashes, version hashes, clocks), auth ops and rotation chunks (sealed to
-the remaining members) until it disconnects. What stops it is the key
-rotation (it can't decrypt new versions), the Writer check (its
-announces are refused) and the blob gate below (it can't fetch X's
-blobs). Rotating X's gossip topic on revocation (deriving it from the
-new epoch's key) would close this; not done yet.
+X's old gossip topics over it. What keeps X's content from it is "Epoch
+topics" (below): the revocation rotates the key, and X's announces,
+presence, settings and auth log move to a topic derived from the new
+key, which it can't name. It still hears X's lobby (rotation chunks
+sealed to the remaining members, the rotator's Owner ops). Behind that
+are the key rotation (it can't decrypt new versions), the Writer check
+(its announces are refused) and the blob gate below (it can't fetch X's
+blobs).
 
 **Blobs.** A connection allowed for any share may carry requests for
 any blob, so each request is checked on its own. `BlobsProtocol::new(&store,
@@ -230,6 +231,114 @@ request type fails closed.
 revokes over D-Bus while running); `tests/e2e-revoke.sh` checks a member
 that learns of a revocation over gossip cuts the revoked node off too.
 
+## Epoch topics
+
+`src/topics.rs`. iroh-gossip has no per-topic authorisation, and the cut
+is per daemon ("Members-only connections"), so a node revoked from share
+X but still in share Y on the same daemon could stay in X's topic. Now
+every share has two kinds of topic:
+
+- **The lobby**: the topic from before ("Share identity and topics"),
+  from the ticket's topic secret or a legacy topic string. Anyone who
+  ever held a ticket can derive it, the revoked included, so it carries
+  only:
+  - key-rotation chunks (`KeyRotation`), each envelope sealed to one
+    recipient; a node sends its pending rotations here every tick;
+  - from a node with pending rotations, the ops that make it an Owner and
+    their causal past (`AuthState::owner_grant_past`: every applied
+    `Create`/`Add`/`Promote` giving it manage access), which is all
+    `rotation::verify_and_decrypt` needs from a member that missed them.
+    For a share whose rotator is its creator that is the `Create` op
+    alone;
+  - a tombstone's own `Remove` (the last op of its causal past).
+
+  Anything else heard on the lobby is dropped, with one warning per share
+  run (`topics::lobby_accepts`). Rotations and ops verify on their own
+  wherever they come from.
+- **The content topic of epoch e**: `blake3::derive_key("rust-peerdup
+  2026-12-03 gossip content topic v1", root || key_e)`, with `root` the
+  topic secret or the legacy topic string and the 32-byte key last
+  (`topics::content_topic`; the context string is part of the format,
+  and a unit test pins a known answer). Only holders of epoch e's key can
+  name it. Version announces, presence, settings and the full auth log go
+  here (`topics::lane_of`).
+
+**Moving.** At the top of each pass the share loop compares the
+keyring's epoch with its content topic's; on a new epoch (minted by a
+revocation, rotation, prune, idle removal or leave rotation here, or
+installed from the lobby) it registers the current members' interest in
+the new topic in the address book (the revoked aren't members, so they
+are never registered; gossip joins only registered peers), joins it,
+publishes the full auth log there at once, and from then on publishes
+content only there. The previous topic is read, never written, for a
+**drain window**: until 20 s (two announce ticks) after the first message
+from another node on the new topic, and 60 s after the move at most
+(`topics::Drain`). Then the handle and its reader are dropped and
+p2panda-net leaves the topic. Nothing is lost by leaving early:
+announces, the auth log and presence are re-sent periodically, and a
+member still on the old topic gets the rotation on the lobby and follows.
+Each topic has a reader task feeding the share loop (`daemon::read_topic`),
+since p2panda-net closes a topic nobody reads ("A topic nobody reads gets
+closed").
+
+**Lagging members.** Every member always reads the lobby. A member back
+after missing rotations is alone on its old content topic; on the lobby
+it gets the rotator's Owner ops and chunks (sent in that order, every
+tick), installs the keys in order (the out-of-order buffer as before),
+and moves. If it can't verify a rotator yet, the chunk is dropped
+(`NotAManager`) and retried on the next re-send. As before, only the
+rotator re-sends a rotation: with it offline, a lagging member waits.
+
+**Joiners.** Tickets carry the whole keyring (every epoch's key, "Ticket
+carries the full auth-log snapshot" and `Ticket::keys`), so a joiner
+derives the current content topic at once.
+
+**Leavers.** A tombstone keeps the content topic of the epoch current at
+the leave (`Tombstone::content_topic`; the keys are deleted with the
+share) and sends every op there, where the members were, and only its
+own `Remove` on the lobby, for members already on a later epoch (they
+hold its causal past from before). Delivery is still confirmed through
+the members-only gate. A tombstone from before this change has no
+content topic and sends everything on the lobby, as it did.
+
+**Forks.** Two keys for one epoch (`InstallOutcome::Conflict`) are two
+content topics: members split by which key they installed until an Owner
+runs `share-rotate-key`. Nothing new is published meanwhile anyway (the
+floor rises, "Old keys after revocation"), and the idle timeout holds
+while the keyring is behind the required epoch.
+
+**What the lobby still reveals** to anyone who held a ticket:
+- that rotations happen, their epochs, the rotator's id and every
+  envelope's `recipient_pubkey`, i.e. the membership at each rotation,
+  members added later included (the envelope format predates this; hiding
+  recipients needs trial decryption and a wire change);
+- the rotator's Owner-grant ops: if that Owner was added after a node's
+  revocation, the Adds and Removes up to its promotion;
+- a leaver's own `Remove`; timing and volume.
+A legacy share's lobby can also be named by anyone who guesses its name.
+
+**Residual.** A member that hasn't heard of the revocation still talks to
+the revoked node on the old content topic (presence, announces, its auth
+log) until the rotation reaches it; the same limit as "Old keys after
+revocation". After it moves, nothing more reaches the revoked node.
+
+**Mixed versions.** Wire v6 (`wire.rs`): no message changed, but a v5
+node would only hear the lobby and silently stop seeing new versions.
+With the bump both sides log "another gossip wire format" once per share
+run (`wire::foreign_version`). A clean break: every member must update.
+
+**Tests.** `topics.rs` has the known answer, separation from the lobby
+and share id, the drain state machine, the lobby filter, and a simulated
+gossip bus running the loop's topic rules with the real rotation and auth
+code (a rotation moves content; a lagging member catches up through the
+lobby when the rotator is an Owner it hadn't heard of; a revoked node on
+the old topic hears only the lobby). `tests/e2e-topics.sh` runs three
+daemons with the `topic-test-hooks` feature (test builds only, never the
+RPM), which logs every received message with its topic: after A revokes B
+from X (B still in Y), B's log shows no X announce, presence or settings,
+only lobby traffic, while A edits X; a lagging C catches up through the
+lobby and syncs, after which B hears nothing from C either.
+
 ## Share identity and topics (v4 tickets)
 
 Before, a share's id was `hex(blake3(topic))[..16]` and its gossip topic
@@ -255,6 +364,8 @@ Now (`src/share.rs`):
   (`TopicSecret`'s `Debug` prints `TopicSecret(..)`). The gossip topic
   id is as good as the secret for joining gossip; it is sent only to
   peers on the topic and never logged by us.
+- Since "Epoch topics" this topic is the share's lobby; content travels
+  on topics derived from the epoch keys.
 - Ticket v4 carries `name` and `topic: ShareTopic` (the secret, or a
   legacy topic string, below); `Ticket::decode` checks that `share_id`
   derives from it, which also keeps it a safe directory name. v3 tickets
@@ -322,7 +433,8 @@ Now (`src/wire.rs`):
   limit**: a peer with a smaller one can't receive the larger messages.
   There is no release yet, so no mixed versions to support.
 - Every message is `bincode((v = 4, nonce, ShareMsg))` (v5 since the
-  idle timeout, same envelope; see "Idle members"), standard config,
+  idle timeout, v6 since epoch topics, same envelope; see "Idle members"
+  and "Epoch topics"), standard config,
   decoded with `with_limit::<{ 64 * 1024 }>()`. `ShareMsg` is externally
   tagged (bincode can't decode serde's internally tagged enums). The
   first byte is the version: a v4 peer drops anything else, including the
@@ -1155,7 +1267,9 @@ what others send) had its topic closed under it after a restart, and
 every later `publish` failed with `channel closed`; the leave never got
 out. `tombstone_loop` therefore subscribes, reads and drops every
 message, and joins the topic again (`gossip.stream`) when a publish
-fails. Any future publish-only task needs the same.
+fails. Any future publish-only task needs the same; the share loop and
+the tombstone run one reader task per topic (`daemon::read_topic`),
+including the old content topic while it drains ("Epoch topics").
 
 ### Gossip subscription must be live before publishes are seen
 `GossipSubscription` is a `tokio::sync::broadcast` receiver under the hood.
@@ -1365,9 +1479,11 @@ and `tests/e2e-leave.sh` (a damaged log on B) cover it.
    second op (`has_left`): two leaves on different heads would cancel
    each other upstream (above).
 
-   While the tombstone exists, a task (`tombstone_loop`) joins the topic
-   and sends the tombstone's ops every announce tick, and nothing else:
-   it never subscribes to the topic, so it applies no op, installs no key,
+   While the tombstone exists, a task (`tombstone_loop`) joins the
+   share's topics and sends the tombstone's ops every announce tick (all
+   of them on the content topic of the epoch it left in, only its
+   `Remove` on the lobby; "Epoch topics"), and nothing else: it reads
+   and drops whatever arrives, so it applies no op, installs no key,
    fetches and publishes nothing, and it refuses every command for the
    share but Shutdown. No timer and no give-up: it survives restarts.
    `share-list` shows the share as `leaving (waiting to reach a member)`;

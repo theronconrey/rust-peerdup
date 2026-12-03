@@ -48,12 +48,19 @@ them do):
   only the revocation reaching the lagging member stops the direct path.
   Details in `INTEGRATION_NOTES.md`, "Old keys after revocation".
 - A peer revoked from one share that is still a member of another share
-  on the same daemon has its connection closed once and may reconnect,
-  and can keep hearing the first share's gossip (announced hashes, clocks, membership changes) over it.
-  It can't fetch that share's files or decrypt anything new
-  (`INTEGRATION_NOTES.md`, "Members-only connections").
-- Shares made before random topics (ticket v4) keep a gossip topic
-  derived from their name, which others can guess; re-create them to get
+  on the same daemon has its connection closed once and may reconnect.
+  It can't fetch that share's files or decrypt anything new, and once the
+  key rotates the share's announces, presence, settings and auth log move
+  to a topic derived from the new key, which it can't name. It can still
+  hear the share's lobby topic: that key rotations happen, who signs them
+  and which member ids receive them (each envelope names its recipient),
+  the ops that made the rotator an Owner, and members' own leave ops.
+  Members that haven't heard of the revocation yet still talk to it on
+  the old topic until the rotation reaches them (`INTEGRATION_NOTES.md`,
+  "Members-only connections" and "Epoch topics").
+- Shares made before random topics (ticket v4) keep a lobby topic
+  derived from their name, which others can guess (their content topics
+  derive from their keys); re-create them to get
   a random one (`INTEGRATION_NOTES.md`, "Share identity and topics").
 - Two Owners revoking or rotating at the same moment can leave the share
   unable to publish until one of them runs `share-rotate-key` (it fails

@@ -362,8 +362,11 @@ would put these gaps in front of users.
 - Revocation cuts a revoked node's live connections, and a member of one
   share can't fetch another share's blobs. *Done (`src/access.rs`,
   `tests/e2e-isolation.sh`). A node still in another share keeps its
-  connection and can still hear the share's gossip (iroh-gossip has no
-  per-topic gate); rotating the topic on revocation is the next step.*
+  connection, since iroh-gossip has no per-topic gate. Content now travels
+  on a gossip topic derived from the current key epoch, so after a
+  revocation it can't name the topic and only hears the share's lobby
+  (rotation chunks and the rotator's Owner ops). Done: `src/topics.rs`,
+  `tests/e2e-topics.sh` (INTEGRATION_NOTES, "Epoch topics").*
 - Bind rotation signatures to the share (group id in the signed bytes).
 - Auth CRDT: process remote ops on a copy and commit only on success; cap
   the pending buffer; check the group id; check the local role before
