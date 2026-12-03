@@ -47,7 +47,7 @@ pub const DRAIN_MAX: Duration = Duration::from_secs(60);
 /// A 32-byte gossip topic id derived from a share's secret material. As
 /// good as the key it comes from for joining the topic, so `Debug` doesn't
 /// print it. Hex in files.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TopicId(pub [u8; 32]);
 
 impl fmt::Debug for TopicId {
@@ -182,6 +182,7 @@ mod tests {
     use crate::rotation::{self, SignedRotation};
     use crate::settings::SignedSettings;
     use crate::share::TopicSecret;
+    use p2panda_auth::traits::Operation;
     use p2panda_core::SigningKey;
     use std::collections::HashMap;
 
