@@ -117,9 +117,10 @@ enum Cmd {
     /// List members not seen for longer than --idle and remove them in one
     /// batch, with one key rotation (Owners only). Owners and this node
     /// are never listed. Asks first unless --yes. Works whether or not the
-    /// share has an idle timeout. Refused while the other members' clocks
-    /// say this node's clock is off by more than 10 minutes, unless --yes
-    /// --ignore-clock.
+    /// share has an idle timeout. Refused while this node's clock is off by
+    /// more than 10 minutes by the other members' clocks, or can't be
+    /// checked (too few members online, or --data-dir with no daemon),
+    /// unless --yes --ignore-clock.
     SharePrune {
         id: String,
         /// How long a member must have gone unseen, like 30d or 12w; at
@@ -129,8 +130,9 @@ enum Cmd {
         /// Don't ask before removing.
         #[arg(long, default_value_t = false)]
         yes: bool,
-        /// With --yes: prune even if the other members' clocks say this
-        /// node's clock is wrong (members may only look idle because of it).
+        /// With --yes: prune by this node's clock even if it is off or
+        /// can't be checked against the other members' clocks. Means "I
+        /// have checked my clock": members may only look idle because of it.
         #[arg(long, default_value_t = false)]
         ignore_clock: bool,
     },
@@ -261,7 +263,7 @@ async fn main() -> Result<()> {
         } => {
             let limit = settings::parse_prune_idle(&idle, &settings::timing())?;
             match direct_dir {
-                Some(dd) => cmd_share_prune_direct(dd, id, limit, yes),
+                Some(dd) => cmd_share_prune_direct(dd, id, limit, yes, ignore_clock),
                 None => cmd_share_prune(id, limit, yes, ignore_clock).await,
             }
         }
@@ -432,18 +434,18 @@ async fn cmd_share_prune(id: String, limit: u64, yes: bool, ignore_clock: bool) 
 }
 
 /// Check this node's clock before `share-prune`. Skewed by the other
-/// members' clocks: refused unless `yes` and `ignore_clock`, which returns
-/// `true` (prune on this clock anyway). Not checked (`None` in direct
-/// mode, or too few members online): a note with the time this clock
-/// reads, so the person can check it.
+/// members' clocks, or not checked at all (`None` in direct mode, or too
+/// few members online): refused unless `yes` and `ignore_clock`, which
+/// returns `true` (prune on this clock anyway). `--ignore-clock` always
+/// means "I've checked my clock".
 fn prune_clock_gate(
     id: &str,
     clock: Option<skew::Estimate>,
     yes: bool,
     ignore_clock: bool,
 ) -> Result<bool> {
-    match clock {
-        Some(skew::Estimate::Within { .. }) => Ok(false),
+    let problem = match clock {
+        Some(skew::Estimate::Within { .. }) => return Ok(false),
         Some(skew::Estimate::Skewed { offset, peers }) => {
             let off = skew::describe_offset(offset);
             eprintln!(
@@ -453,30 +455,27 @@ fn prune_clock_gate(
                 if peers == 1 { "" } else { "s" },
                 skew::CLOCK_TOLERANCE_SECS / 60
             );
-            if yes && ignore_clock {
-                eprintln!("--ignore-clock: pruning by this node's clock anyway.");
-                Ok(true)
-            } else {
-                Err(anyhow!(
-                    "not pruning share {id}: this node's clock is {off} the other members' \
-                     (offset {offset}s). Fix the clock, or run share-prune again with \
-                     --yes --ignore-clock"
-                ))
-            }
+            format!("this node's clock is {off} the other members' (offset {offset}s)")
         }
-        Some(skew::Estimate::TooFew { .. }) | None => {
-            let reads = lastseen::describe_time(Some(skew::wall_now()));
-            eprintln!(
-                "Note: this node's clock could not be checked against the other members' \
-                 ({}). It reads {reads}; check that it is right.",
-                if clock.is_some() {
-                    "too few of them online"
-                } else {
-                    "no daemon running"
-                }
-            );
-            Ok(false)
-        }
+        Some(skew::Estimate::TooFew { peers, need }) => format!(
+            "this node's clock can't be checked: {peers} of the {need} other members \
+             needed are online. It reads {}",
+            lastseen::describe_time(Some(skew::wall_now()))
+        ),
+        None => format!(
+            "this node's clock can't be checked: no daemon is running (--data-dir), so \
+             there are no other members' clocks to compare. It reads {}",
+            lastseen::describe_time(Some(skew::wall_now()))
+        ),
+    };
+    if yes && ignore_clock {
+        eprintln!("--ignore-clock: pruning share {id} by this node's clock; {problem}.");
+        Ok(true)
+    } else {
+        Err(anyhow!(
+            "not pruning share {id}: {problem}. Fix or check the clock, then run \
+             share-prune again with --yes --ignore-clock"
+        ))
     }
 }
 
@@ -838,7 +837,13 @@ fn cmd_share_set_direct(data_dir: PathBuf, id: String, idle: Option<u64>) -> Res
     Ok(())
 }
 
-fn cmd_share_prune_direct(data_dir: PathBuf, id: String, limit: u64, yes: bool) -> Result<()> {
+fn cmd_share_prune_direct(
+    data_dir: PathBuf,
+    id: String,
+    limit: u64,
+    yes: bool,
+    ignore_clock: bool,
+) -> Result<()> {
     let _lock = lock_for_direct_write(&data_dir)?;
     let configs = share::load_all(&data_dir)?;
     let cfg = configs
@@ -852,8 +857,8 @@ fn cmd_share_prune_direct(data_dir: PathBuf, id: String, limit: u64, yes: bool) 
     let seen = lastseen::LastSeen::load(&data_dir, &id)?;
     let me = auth::MemberId(*identity.verifying_key().as_bytes());
     let rows = idle::activity(auth_state.members(group_id), &seen);
-    // No daemon here, so no clock samples: say what the clock reads.
-    prune_clock_gate(&id, None, yes, false)?;
+    // No daemon here, so no clock samples: refused unless --ignore-clock.
+    prune_clock_gate(&id, None, yes, ignore_clock)?;
     let due = idle::idle_members(&rows, me, limit, skew::wall_now());
     if !confirm_prune(&id, limit, &due, yes)? {
         return Ok(());
@@ -1269,9 +1274,27 @@ mod cli_tests {
             peers: 2,
         });
         assert!(!prune_clock_gate("s", within, false, false).unwrap());
+        // A clock that can't be checked is refused the same way.
         let unchecked = Some(Estimate::TooFew { peers: 0, need: 1 });
-        assert!(!prune_clock_gate("s", unchecked, false, false).unwrap());
-        assert!(!prune_clock_gate("s", None, true, true).unwrap());
+        for clock in [unchecked, None] {
+            for (yes, ignore) in [(false, false), (true, false), (false, true)] {
+                let err = prune_clock_gate("s", clock, yes, ignore)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("can't be checked"), "{err}");
+                assert!(err.contains("It reads "), "{err}");
+                assert!(err.contains("--ignore-clock"), "{err}");
+            }
+            assert!(prune_clock_gate("s", clock, true, true).unwrap());
+        }
+        let err = prune_clock_gate("s", None, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no daemon"), "{err}");
+        let err = prune_clock_gate("s", unchecked, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("0 of the 1"), "{err}");
         let cli = Cli::try_parse_from([
             "rust-peerdup",
             "share-prune",

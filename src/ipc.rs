@@ -380,9 +380,9 @@ impl Daemon1Iface {
 
     /// Remove `members` (hex) from a share in one batch, with one key
     /// rotation pass, if each is still idle for longer than `idle_secs`.
-    /// Owners only. Refused while this node's clock looks wrong
-    /// (`ShareClock`); with it in step, each member must be idle by both
-    /// clocks. Returns the new epoch.
+    /// Owners only. Refused while this node's clock looks wrong or can't
+    /// be checked (`ShareClock` skewed or too-few); with it in step, each
+    /// member must be idle by both clocks. Returns the new epoch.
     async fn share_prune(
         &self,
         id: &str,

@@ -1605,7 +1605,7 @@ the Owner's daemon asks the members' clocks before it removes anyone:
   be removed are offline by definition, so asking for 2 out of 2 others
   would mean a share of three never removes its idle member. With no
   member online nothing is removed (`Hold::ClockUnchecked`): an Owner
-  alone with only idle members needs `share-prune`.
+  alone with only idle members needs `share-prune --yes --ignore-clock`.
 - *Tolerance.* `skew::CLOCK_TOLERANCE_SECS`, 10 minutes: the bound
   presence and announces already use for a future send time, so a slow
   clock past it shows the same way it is refused. Far above network delay
@@ -1616,12 +1616,14 @@ the Owner's daemon asks the members' clocks before it removes anyone:
 - *Logging.* `Hold::ClockSkewed` logs one warning per share with the
   offset (again only after the reason changed); the check reruns every
   `check_every`.
-- *share-prune.* The CLI asks the daemon (`ShareClock`). Skewed: it
-  prints the offset and refuses unless `--yes --ignore-clock`, which uses
-  `SharePruneIgnoringClock`; `SharePrune` itself refuses while skewed, so
-  an older CLI can't bypass it. In step: both clocks, in the CLI and the
-  daemon. Too few online, or direct mode (no daemon, no samples): it
-  prints what the local clock reads and goes ahead; a person decided.
+- *share-prune.* The CLI asks the daemon (`ShareClock`). If the clock
+  is skewed, or can't be checked (too few members online, or direct mode
+  with `--data-dir`: no daemon, no samples), it refuses, saying which
+  (the offset, or why it can't check and what the local clock reads),
+  unless `--yes --ignore-clock`, which uses `SharePruneIgnoringClock`.
+  `--ignore-clock` always means "I've checked my clock". `SharePrune`
+  itself refuses in both cases, so an older CLI can't bypass it. In step:
+  both clocks, in the CLI and the daemon.
 - *Visibility.* `share-members` shows the offset when it is over the
   tolerance, and "not checked" when the share has a timeout and too few
   members are online; D-Bus `ShareClock` returns `(state, offset, peers,

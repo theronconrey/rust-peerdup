@@ -2236,9 +2236,9 @@ struct PruneClock {
 /// `share-prune`: remove `members` in one batch if each is still idle for
 /// longer than `limit` seconds in this node's view (Owners and this node
 /// never are). The CLI listed them from the same view and asked first.
-/// With a skewed clock it refuses unless told to ignore the clock; with
-/// the clock in step, each member must be idle by both clocks; with too
-/// few members online to tell, a person decided, so it goes ahead.
+/// With a skewed clock, or too few members online to check it, it
+/// refuses unless told to ignore the clock; with the clock in step, each
+/// member must be idle by both clocks.
 #[allow(clippy::too_many_arguments)]
 async fn handle_prune(
     config: &ShareConfig,
@@ -2269,6 +2269,14 @@ async fn handle_prune(
                 skew::CLOCK_TOLERANCE_SECS / 60
             ));
         }
+        Estimate::TooFew { peers, need } if !clock.ignore => {
+            return Err(anyhow!(
+                "this node's clock can't be checked: {peers} of the {need} other members \
+                 needed are online. It reads {}; nothing removed. Check the clock, then run \
+                 share-prune with --yes --ignore-clock",
+                lastseen::describe_time(Some(now))
+            ));
+        }
         Estimate::Skewed { offset, .. } => {
             tracing::warn!(share_id = %config.id, offset_secs = offset,
                 "share-prune --ignore-clock: pruning by this node's clock, which the other members' say is {} theirs",
@@ -2277,7 +2285,7 @@ async fn handle_prune(
         }
         Estimate::TooFew { .. } => {
             tracing::warn!(share_id = %config.id,
-                "share-prune: too few members online to check this node's clock; pruning by it");
+                "share-prune --ignore-clock: too few members online to check this node's clock; pruning by it");
             idle::idle_members(&rows, me, limit, now)
         }
     };
@@ -4707,6 +4715,32 @@ mod tests {
         );
         assert_eq!(auth_state.ops().len(), ops, "nothing signed");
         assert!(pending.is_empty());
+        // So does a clock it can't check.
+        let err = handle_prune(
+            &config,
+            td.path(),
+            &identity,
+            &key,
+            &mut auth_state,
+            &mut pending,
+            &seen,
+            timeout,
+            &[me_of(&r2)],
+            PruneClock {
+                estimate: Estimate::TooFew { peers: 1, need: 2 },
+                ignore: false,
+                now: real,
+            },
+            0,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("can't be checked") && err.contains("--ignore-clock"),
+            "{err}"
+        );
+        assert_eq!(auth_state.ops().len(), ops, "nothing signed");
 
         // With the clock right, only r2 is due, by both clocks.
         let right = samples.estimate(&others, real, mono);
