@@ -11,6 +11,9 @@
 #   3. C goes offline. After the timeout A removes C (one batch, one
 #      rotation), B installs the new key and keeps syncing with A.
 #   4. B stays online the whole time and is never removed.
+#   5. A restarts with its clock three hours fast (PEERDUP_TEST_CLOCK_OFFSET,
+#      test builds only): by its own clock B looks idle, but B's presence
+#      messages say A's clock is wrong, so A warns once and removes nobody.
 #
 # Runs on test timing: PEERDUP_TEST_IDLE_UNIT=seconds makes durations take
 # seconds and shortens the minimum timeout, the warm-up and the check
@@ -165,6 +168,19 @@ never "A removes B, who stays online" dropped a "$pub_b"
 pd a share-members "$share" | grep "$pub_b" | grep -q writer || fail "B is no longer a writer at A"
 pd a share-members "$share" | grep "$pub_a" | grep -q owner || fail "A is no longer the Owner"
 pd a share-members "$share" | sed 's/^/    /'
+
+info "A's clock runs three hours fast; B's clock says so and A removes nobody"
+stop a
+PEERDUP_TEST_CLOCK_OFFSET=10800 "$BIN" --data-dir "$(data a)" serve --no-dbus \
+    >>"$SCRATCH/a.log" 2>&1 & PID[a]=$!
+skew_warning="not removing idle members: by the other members' clocks this node's clock is"
+wait_for "A logs that its clock is ahead of B's" logged a "$skew_warning"
+plain_log a | grep "$skew_warning" | cut -c1-300 | sed 's/^/    /'
+plain_log a | grep "$skew_warning" | grep -q "ahead of" || fail "A's warning doesn't say its clock is ahead"
+never "A, with a fast clock, removes B" dropped a "$pub_b"
+[ "$(count_logged a "$skew_warning")" = 1 ] || fail "A didn't warn exactly once"
+[ "$(count_logged a "removed an idle member")" = 1 ] || fail "A removed someone with a fast clock"
+ok "A held off: one warning, B still a member"
 
 for p in a b; do
     kill -0 "${PID[$p]}" 2>/dev/null || fail "daemon ${p^^} exited early"
