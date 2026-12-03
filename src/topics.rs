@@ -410,9 +410,7 @@ mod tests {
                     out.push((self.content.1, msg));
                 }
             }
-            for rot in &self.pending {
-                out.push((lobby, ShareMsg::KeyRotation(rot.clone())));
-            }
+            // The Owner ops first, then the chunks, as the daemon does.
             if !self.pending.is_empty() {
                 let ops = self
                     .auth
@@ -421,6 +419,9 @@ mod tests {
                     .map(|o| o.encode().unwrap())
                     .collect();
                 out.push((lobby, ShareMsg::AuthOps { ops }));
+            }
+            for rot in &self.pending {
+                out.push((lobby, ShareMsg::KeyRotation(rot.clone())));
             }
             out
         }
@@ -571,9 +572,18 @@ mod tests {
         let removal = nodes[id].auth.ops().last().unwrap().id();
         assert!(lobby_ops.iter().all(|o| o.id() != removal));
 
-        // C comes back on epoch 1, without D's Add: it can't verify D's
-        // rotation until the lobby's ops arrive, then it follows.
+        // C comes back on epoch 1, without D's Add: it can verify D's
+        // rotation only thanks to the lobby's ops, then it follows.
         assert!(!nodes[ic].auth.is_member(group, nodes[id].member()));
+        assert!(matches!(
+            rotation::verify_and_decrypt(
+                &nodes[id].pending[0],
+                &nodes[ic].auth,
+                group,
+                &nodes[ic].id
+            ),
+            rotation::VerifyOutcome::NotAManager
+        ));
         let online = [true, true, true, true];
         let c_id = nodes[ic].member();
         let t1 = t0 + s(200);

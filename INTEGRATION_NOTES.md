@@ -842,9 +842,13 @@ has, and the fork raises the floor) and publishes nothing until an Owner
 runs `share-rotate-key`.
 
 `tests/e2e-revoke.sh` covers the lagging Writer: D is stopped before the
-revocation, edits offline, restarts without knowing; A refuses its
-epoch-1 version, D gets the rotated key, re-encrypts ("republished under
-epoch 2"), and A and C accept it. B is stopped while D lags, because D
+revocation, edits offline, restarts without knowing; its epoch-1
+version goes out on epoch 1's content topic, which A has left ("Epoch
+topics"), so A never applies it; D gets the rotated key on the lobby,
+re-encrypts ("republished under epoch 2"), and A and C accept it. (Before
+epoch topics A heard that version and refused it; the refusal is still
+there for a version that does arrive, e.g. during a drain window, and has
+unit tests.) B is stopped while D lags, because D
 would serve it (the residual risk), and never gets the edit.
 
 ## Phase 7: D-Bus IPC

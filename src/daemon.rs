@@ -1220,8 +1220,8 @@ async fn sync_loop(
                 // Owner, so a member that missed them can check our
                 // rotations and follow us to the new content topic.
                 if !pending_rotations.is_empty() {
-                    publish_pending_rotations(&lobby, &pending_rotations, &config.id).await;
                     publish_ops(&lobby, &auth_state.owner_grant_past(group_id, me), &config.id, "lobby auth ops").await;
+                    publish_pending_rotations(&lobby, &pending_rotations, &config.id).await;
                 }
                 if let Some(s) = &idle_state.settings {
                     publish_msg(&content.handle, ShareMsg::Settings(s.clone()), &config.id, "settings").await;
