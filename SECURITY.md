@@ -81,8 +81,9 @@ them do):
   another member from looking idle (it can claim it saw it up to now),
   and colluding members can keep someone in a share indefinitely; that is
   accepted. No member can make another look idle: views only ever move
-  a time later, never past the receiver's clock. An Owner whose clock or
-  view is wrong can remove members early; Owners are trusted
+  a time later, never past the receiver's clock. An Owner whose view is
+  wrong can remove members early; Owners are trusted
   (`INTEGRATION_NOTES.md`, "Idle members").
+  An Owner's daemon removes no one while the members online say its clock is off by more than 10 minutes, or none are online to say; members lying about their clocks together can defeat that check ("Clock check").
 
 The threat model is in `INTEGRATION_NOTES.md` ("Threat model: wire-only").
