@@ -70,8 +70,8 @@ impl Estimate {
 
     /// A row for D-Bus: `(state, offset, peers, need)`, the state one of
     /// `within`, `skewed` or `too-few`.
-    pub fn to_wire(&self) -> WireEstimate {
-        match *self {
+    pub fn to_wire(self) -> WireEstimate {
+        match self {
             Estimate::Within { offset, peers } => ("within".into(), offset, peers as u32, 0),
             Estimate::Skewed { offset, peers } => ("skewed".into(), offset, peers as u32, 0),
             Estimate::TooFew { peers, need } => ("too-few".into(), 0, peers as u32, need as u32),
