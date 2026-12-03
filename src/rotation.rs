@@ -400,9 +400,11 @@ mod tests {
     /// are sealed and opened with. A peer on one RPM must open envelopes
     /// sealed by a peer on another, so a dependency bump (ed25519-dalek,
     /// curve25519-dalek, crypto_box) must not change these bytes. Recorded
-    /// on ed25519-dalek 2.2.0.
-    const KAT_BOX_SECRET_HEX: &str = "PENDING";
-    const KAT_BOX_PUBLIC_HEX: &str = "PENDING";
+    /// on ed25519-dalek 2.2.0 (CI run 47022391624).
+    const KAT_BOX_SECRET_HEX: &str =
+        "2fad39fefd7fa3e200a9c626eef599e61a2d055c48a8288a4e7e4c4bca3928f8";
+    const KAT_BOX_PUBLIC_HEX: &str =
+        "761d88ec830413919dfe9d4d1d56f17e653c8c994082df5b137b90a0ae6edf74";
 
     #[test]
     fn identity_to_box_key_conversion_is_stable() {
