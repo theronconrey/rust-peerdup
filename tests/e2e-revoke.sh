@@ -19,9 +19,10 @@
 #   7. Old keys after revocation (INTEGRATION_NOTES.md): D is stopped
 #      before the revocation and edits while offline. Restarted, it doesn't
 #      know of the revocation and publishes its edit under the old key
-#      epoch 1; A, which knows, refuses that version. D then gets the auth
-#      ops and the rotated key, re-encrypts its version under epoch 2, and
-#      A and C accept it. B never gets it.
+#      epoch 1, on epoch 1's content topic, where A no longer is ("Epoch
+#      topics"): A never applies that version. D gets the rotated key on
+#      the lobby, moves to epoch 2's topic, re-encrypts its version under
+#      epoch 2, and A and C accept it. B never gets it.
 #
 # Usage: tests/e2e-revoke.sh [path/to/rust-peerdup]   (default: target/debug)
 
@@ -175,29 +176,15 @@ start d
 d_restarted() { [ "$(grep -c "sync started" "$SCRATCH/d.log")" -ge 2 ]; }
 wait_for "D starts again" d_restarted
 
-# A sends its auth log and pending rotations every 10 s, the first time
-# 10 s after it starts; until then D can't learn of the revocation. D
-# announces every 10 s. So A runs for 8 s at a time until one of D's
-# announces lands in that window and A refuses D's epoch-1 version.
-refused_d() { grep -q "requires >= 2 after a revocation" "$SCRATCH/a.log"; }
-refused=""
-for round in 1 2 3 4 5 6 7 8; do
-    start a
-    deadline=$((SECONDS + 8))
-    while [ "$SECONDS" -lt "$deadline" ]; do
-        if refused_d; then refused=1; break; fi
-        sleep 0.5
-    done
-    [ -n "$refused" ] && break
-    stop a
-done
-[ -n "$refused" ] || fail "A never refused D's epoch-1 version"
-grep -m1 "requires >= 2 after a revocation" "$SCRATCH/a.log" | sed 's/^/    /'
-ok "A refused D's version under epoch 1 (round $round)"
-grep -q "republished under epoch" "$SCRATCH/d.log" \
-    && fail "D re-encrypted before it had the rotated key"
-has a "offline edit from D" from-d.txt && fail "D's epoch-1 version reached A"
-
+# D announces its epoch-1 version on epoch 1's content topic. A is on
+# epoch 2's (since the revocation; a restart joins only the current one),
+# which D can't name until it has the key, so that version never reaches
+# A: D first gets the rotation on the lobby. (A's epoch refusal stays
+# behind this, for a version that does arrive; INTEGRATION_NOTES.md, "Old
+# keys after revocation".)
+a_applied_epoch1() { sed -e 's/\x1b\[[0-9;]*m//g' "$SCRATCH/a.log" | grep -F "applied remote version" | grep -c "epoch=1" || true; }
+a_epoch1_before="$(a_applied_epoch1)"
+start a
 start c
 d_rotated() { grep -q "installed rotated key" "$SCRATCH/d.log"; }
 d_republished() { grep -q "republished under epoch 2" "$SCRATCH/d.log"; }
@@ -207,6 +194,8 @@ wait_for "D re-encrypts its current version under epoch 2" d_republished
 grep -m1 "republished under epoch 2" "$SCRATCH/d.log" | sed 's/^/    /'
 wait_for "D's edit reaches A under epoch 2" has a "offline edit from D" from-d.txt
 wait_for "D's edit reaches C" has c "offline edit from D" from-d.txt
+[ "$(a_applied_epoch1)" = "$a_epoch1_before" ] || fail "A applied a version under epoch 1 after the revocation"
+ok "A applied D's edit only under epoch 2"
 wait_for "D learns that B was revoked" d_dropped_b
 
 start b

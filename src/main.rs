@@ -21,6 +21,7 @@ mod share_state;
 mod skew;
 mod ticket;
 mod tombstone;
+mod topics;
 mod transfer;
 mod wire;
 

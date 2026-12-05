@@ -42,3 +42,7 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 # on short test timing (src/settings.rs, TEST_SECONDS), for
 # tests/e2e-idle.sh.
 idle-test-hooks = []
+# Test builds only, never the RPM: logs every gossip message a share
+# receives, with the topic it came in on (lobby or content-<epoch>), for
+# tests/e2e-topics.sh.
+topic-test-hooks = []

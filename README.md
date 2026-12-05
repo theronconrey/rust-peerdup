@@ -138,7 +138,8 @@ Edits in either share root propagate within ~1–2 seconds.
 
 Invites are ticket format v4; tickets from older builds are refused.
 A share made before random topics keeps working with its old id and
-gossip topic, which derive from its name and can be guessed; the daemon
+lobby topic, which derive from its name and can be guessed (its content
+topics derive from its keys); the daemon
 warns about it at start. To move it to a random topic, create a new
 share on the same folder and invite the members again.
 

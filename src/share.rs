@@ -169,6 +169,16 @@ impl ShareTopic {
     pub fn is_legacy(&self) -> bool {
         matches!(self, ShareTopic::Legacy(_))
     }
+
+    /// The bytes the share's per-epoch content topics derive from
+    /// (`topics::content_topic`): the secret, or a legacy topic string.
+    /// As secret as the secret; never log it.
+    pub(crate) fn root_bytes(&self) -> &[u8] {
+        match self {
+            ShareTopic::Secret(s) => &s.0,
+            ShareTopic::Legacy(t) => t.as_bytes(),
+        }
+    }
 }
 
 /// A configured share (`shares/<id>/share.json`). On disk it is

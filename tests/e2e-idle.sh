@@ -89,7 +89,9 @@ plain_log() { sed -e 's/\x1b\[[0-9;]*m//g' "$SCRATCH/$1.log" 2>/dev/null; }
 logged() { plain_log "$1" | grep -q "$2"; }
 count_logged() { plain_log "$1" | grep -c "$2" || true; }
 dropped() { local m; m="$(pd "$1" share-members "$share")" && ! grep -q "$2" <<<"$m"; }
-timeout_is() { pd "$1" share-members "$share" | grep -q "^Idle timeout: $2 "; }
+# grep reads all of it: with -q it can exit before share-members has
+# written everything, which then dies of EPIPE and pipefail fails the check.
+timeout_is() { pd "$1" share-members "$share" | grep "^Idle timeout: $2 " >/dev/null; }
 b_has_epoch() { plain_log b | grep "installed rotated key" | grep -q "epoch=$1"; }
 a_applied_epoch() { plain_log a | grep "applied remote version" | grep -q "epoch=$1"; }
 
