@@ -10,12 +10,18 @@ mod daemon;
 mod data_dir;
 mod epochs;
 mod identity;
+mod idle;
 mod ipc;
+mod lastseen;
 mod lock;
 mod rotation;
+mod settings;
 mod share;
 mod share_state;
+mod skew;
 mod ticket;
+mod tombstone;
+mod topics;
 mod transfer;
 mod wire;
 
@@ -93,11 +99,59 @@ enum Cmd {
         /// are disabled because they are not encrypted.
         #[arg(long, value_enum)]
         role: ShareRole,
+        /// Remove members not seen for longer than this, like 30d, 12w or
+        /// 6m (m = 30 days); at least 7d. An Owner's daemon removes them
+        /// and rotates the key. Off by default; change it with share-set.
+        #[arg(long, value_name = "DURATION")]
+        idle_timeout: Option<String>,
+    },
+    /// Change a share's settings (Owners only). The daemon signs them and
+    /// sends them to the members; invites carry them.
+    ShareSet {
+        id: String,
+        /// Remove members not seen for longer than this, like 30d, 12w or
+        /// 6m (m = 30 days), at least 7d; or "off". Owners are never
+        /// removed. Being offline that long counts as leaving.
+        #[arg(long, value_name = "DURATION|off")]
+        idle_timeout: String,
+    },
+    /// List members not seen for longer than --idle and remove them in one
+    /// batch, with one key rotation (Owners only). Owners and this node
+    /// are never listed. Asks first unless --yes. Works whether or not the
+    /// share has an idle timeout. Refused while this node's clock is off by
+    /// more than 10 minutes by the other members' clocks, or can't be
+    /// checked (too few members online, or --data-dir with no daemon),
+    /// unless --yes --ignore-clock.
+    SharePrune {
+        id: String,
+        /// How long a member must have gone unseen, like 30d or 12w; at
+        /// least 1d.
+        #[arg(long, value_name = "DURATION")]
+        idle: String,
+        /// Don't ask before removing.
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+        /// With --yes: prune by this node's clock even if it is off or
+        /// can't be checked against the other members' clocks. Means "I
+        /// have checked my clock": members may only look idle because of it.
+        #[arg(long, default_value_t = false)]
+        ignore_clock: bool,
     },
     /// List configured shares.
     ShareList,
-    /// Remove a share by id.
+    /// Drop a share from this machine only. The other members are not told
+    /// and still list you; to leave a share, use share-leave. The files in
+    /// the share folder stay.
     ShareRemove { id: String },
+    /// Leave a share: sign your own removal and drop the share from this
+    /// machine, keeping only a small tombstone; the daemon sends the
+    /// removal until a member confirms it (across restarts), then forgets
+    /// the share. The files in the share folder stay. An Owner of the
+    /// share sends the remaining members a new key, so you can't read what
+    /// they add later; you keep everything up to now. The only Owner of a
+    /// share can't leave it. With --data-dir the daemon starts sending
+    /// when it next starts.
+    ShareLeave { id: String },
     /// Rotate the encryption key for a share. Generates a new key, appends
     /// it to the keyring (as a new epoch). Old ciphertexts encrypted under
     /// previous epochs remain decryptable.
@@ -132,7 +186,8 @@ enum Cmd {
     /// List peers observed in this share's history. Activity-based, not
     /// ACL-based; for ACL membership use `share members`.
     SharePeers { id: String },
-    /// List current ACL members and their roles for a share.
+    /// List current ACL members, their roles and when each was last seen,
+    /// and the share's idle timeout.
     ShareMembers { id: String },
     /// Revoke a member from a share's auth group.
     ShareRevoke {
@@ -179,10 +234,40 @@ async fn main() -> Result<()> {
             };
             cmd_serve(data_dir, !no_dbus, relays).await
         }
-        Cmd::ShareAdd { name, path, role } => match direct_dir {
-            Some(dd) => cmd_share_add_direct(dd, name, path, role),
-            None => cmd_share_add(name, path, role).await,
-        },
+        Cmd::ShareAdd {
+            name,
+            path,
+            role,
+            idle_timeout,
+        } => {
+            let idle = match idle_timeout {
+                Some(s) => settings::parse_idle_timeout(&s, &settings::timing())?,
+                None => None,
+            };
+            match direct_dir {
+                Some(dd) => cmd_share_add_direct(dd, name, path, role, idle),
+                None => cmd_share_add(name, path, role, idle).await,
+            }
+        }
+        Cmd::ShareSet { id, idle_timeout } => {
+            let idle = settings::parse_idle_timeout(&idle_timeout, &settings::timing())?;
+            match direct_dir {
+                Some(dd) => cmd_share_set_direct(dd, id, idle),
+                None => cmd_share_set(id, idle).await,
+            }
+        }
+        Cmd::SharePrune {
+            id,
+            idle,
+            yes,
+            ignore_clock,
+        } => {
+            let limit = settings::parse_prune_idle(&idle, &settings::timing())?;
+            match direct_dir {
+                Some(dd) => cmd_share_prune_direct(dd, id, limit, yes, ignore_clock),
+                None => cmd_share_prune(id, limit, yes, ignore_clock).await,
+            }
+        }
         Cmd::ShareList => match direct_dir {
             Some(dd) => cmd_share_list_direct(dd),
             None => cmd_share_list().await,
@@ -190,6 +275,10 @@ async fn main() -> Result<()> {
         Cmd::ShareRemove { id } => match direct_dir {
             Some(dd) => cmd_share_remove_direct(dd, id),
             None => cmd_share_remove(id).await,
+        },
+        Cmd::ShareLeave { id } => match direct_dir {
+            Some(dd) => cmd_share_leave_direct(dd, id),
+            None => cmd_share_leave(id).await,
         },
         Cmd::ShareRotateKey { id } => match direct_dir {
             Some(dd) => cmd_share_rotate_key_direct(dd, id),
@@ -280,7 +369,12 @@ async fn cmd_serve(
 
 // ── D-Bus client paths (default) ─────────────────────────────────────────────
 
-async fn cmd_share_add(name: String, path: PathBuf, role: ShareRole) -> Result<()> {
+async fn cmd_share_add(
+    name: String,
+    path: PathBuf,
+    role: ShareRole,
+    idle: Option<u64>,
+) -> Result<()> {
     let path = if path.is_absolute() {
         path
     } else {
@@ -293,7 +387,139 @@ async fn cmd_share_add(name: String, path: PathBuf, role: ShareRole) -> Result<(
     let role_str = role_to_str(role);
     let share_id = client.share_add(&name, &path, role_str).await?;
     println!("Added share {share_id} ({name})");
+    if let Some(secs) = idle {
+        client.share_set(&share_id, secs).await?;
+        println!("Idle timeout: {}", settings::format_duration(secs));
+    }
     Ok(())
+}
+
+async fn cmd_share_set(id: String, idle: Option<u64>) -> Result<()> {
+    let client = client::DaemonClient::connect().await?;
+    client.share_set(&id, idle.unwrap_or(0)).await?;
+    println!("Share {id}: idle timeout {}", settings::describe(idle));
+    println!("The daemon sends the change to the members on the next announce tick.");
+    Ok(())
+}
+
+async fn cmd_share_prune(id: String, limit: u64, yes: bool, ignore_clock: bool) -> Result<()> {
+    let client = client::DaemonClient::connect().await?;
+    let me = auth::MemberId::from_hex(&client.whoami().await?)?;
+    let rows = client
+        .share_activity(&id)
+        .await?
+        .iter()
+        .map(idle::from_wire)
+        .collect::<Result<Vec<_>>>()?;
+    let clock = skew::Estimate::from_wire(&client.share_clock(&id).await?)?;
+    let ignoring = prune_clock_gate(&id, Some(clock), yes, ignore_clock)?;
+    let now = skew::wall_now();
+    let due = match clock {
+        skew::Estimate::Within { offset, .. } => {
+            idle::idle_by_both_clocks(&rows, me, limit, now, offset)
+        }
+        _ => idle::idle_members(&rows, me, limit, now),
+    };
+    if !confirm_prune(&id, limit, &due, yes)? {
+        return Ok(());
+    }
+    let members: Vec<String> = due.iter().map(|d| d.member.to_hex()).collect();
+    let epoch = client.share_prune(&id, limit, members, ignoring).await?;
+    println!(
+        "Removed {} member{} from share {id}; rotated the key to epoch {epoch}.",
+        due.len(),
+        if due.len() == 1 { "" } else { "s" }
+    );
+    println!("The daemon sends the new key to the remaining members on the next announce tick.");
+    Ok(())
+}
+
+/// Check this node's clock before `share-prune`. Skewed by the other
+/// members' clocks, or not checked at all (`None` in direct mode, or too
+/// few members online): refused unless `yes` and `ignore_clock`, which
+/// returns `true` (prune on this clock anyway). `--ignore-clock` always
+/// means "I've checked my clock".
+fn prune_clock_gate(
+    id: &str,
+    clock: Option<skew::Estimate>,
+    yes: bool,
+    ignore_clock: bool,
+) -> Result<bool> {
+    let problem = match clock {
+        Some(skew::Estimate::Within { .. }) => return Ok(false),
+        Some(skew::Estimate::Skewed { offset, peers }) => {
+            let off = skew::describe_offset(offset);
+            eprintln!(
+                "Warning: by the clocks of {peers} other member{} of share {id}, this node's \
+                 clock is {off} theirs (offset {offset}s; tolerance {} minutes). Members may \
+                 look idle only because of it.",
+                if peers == 1 { "" } else { "s" },
+                skew::CLOCK_TOLERANCE_SECS / 60
+            );
+            format!("this node's clock is {off} the other members' (offset {offset}s)")
+        }
+        Some(skew::Estimate::TooFew { peers, need }) => format!(
+            "this node's clock can't be checked: {peers} of the {need} other members \
+             needed are online. It reads {}",
+            lastseen::describe_time(Some(skew::wall_now()))
+        ),
+        None => format!(
+            "this node's clock can't be checked: no daemon is running (--data-dir), so \
+             there are no other members' clocks to compare. It reads {}",
+            lastseen::describe_time(Some(skew::wall_now()))
+        ),
+    };
+    if yes && ignore_clock {
+        eprintln!("--ignore-clock: pruning share {id} by this node's clock; {problem}.");
+        Ok(true)
+    } else {
+        Err(anyhow!(
+            "not pruning share {id}: {problem}. Fix or check the clock, then run \
+             share-prune again with --yes --ignore-clock"
+        ))
+    }
+}
+
+/// Print the members `share-prune` would remove and ask (unless `yes`).
+/// `false` if there is nobody to remove or the answer is no.
+fn confirm_prune(id: &str, limit: u64, due: &[idle::Idle], yes: bool) -> Result<bool> {
+    let span = settings::format_duration(limit);
+    if due.is_empty() {
+        println!("No member of share {id} has gone unseen for longer than {span}.");
+        return Ok(false);
+    }
+    println!("Members of share {id} not seen for longer than {span}:");
+    let now = skew::wall_now();
+    for d in due {
+        let seen = match d.last_seen {
+            Some(_) => lastseen::describe_ago(d.last_seen, now),
+            None => format!(
+                "never (member here since {})",
+                lastseen::describe_ago(Some(d.since), now)
+            ),
+        };
+        println!("  {}  last seen {seen}", d.member.to_hex());
+    }
+    if yes {
+        return Ok(true);
+    }
+    use std::io::Write;
+    eprint!(
+        "Remove {} member{} and rotate the key? [y/N] ",
+        due.len(),
+        if due.len() == 1 { "" } else { "s" }
+    );
+    std::io::stderr().flush().ok();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("reading the answer")?;
+    if matches!(line.trim(), "y" | "Y" | "yes" | "Yes" | "YES") {
+        Ok(true)
+    } else {
+        println!("Nothing removed.");
+        Ok(false)
+    }
 }
 
 async fn cmd_share_list() -> Result<()> {
@@ -303,17 +529,38 @@ async fn cmd_share_list() -> Result<()> {
         println!("No shares configured");
         return Ok(());
     }
+    print_shares(
+        shares
+            .into_iter()
+            .map(|(id, name, path, role, _created_at)| (id, role, name, path))
+            .collect(),
+    );
+    Ok(())
+}
+
+/// Role shown for a share whose auth.log doesn't replay.
+const BROKEN: &str = "broken";
+/// Role shown for a share this node left, while its tombstone waits.
+const LEAVING: &str = "leaving";
+
+/// `(id, role, name, path)` rows, with a note after broken and leaving
+/// shares.
+fn print_shares(rows: Vec<(String, String, String, String)>) {
     println!("{:<18} {:<8} {:<20} PATH", "ID", "ROLE", "NAME");
-    for (id, name, path, role, _created_at) in shares {
+    for (id, role, name, path) in rows {
+        let note = match role.as_str() {
+            LEAVING => "  leaving (waiting to reach a member)",
+            BROKEN => "  broken: its auth.log doesn't replay; share-remove it and join again",
+            _ => "",
+        };
         println!(
-            "{:<18} {:<8} {:<20} {}",
+            "{:<18} {:<8} {:<20} {}{note}",
             id,
             role,
             truncate(&name, 20),
             path
         );
     }
-    Ok(())
 }
 
 async fn cmd_share_rotate_key(id: String) -> Result<()> {
@@ -347,21 +594,73 @@ async fn cmd_share_peers(id: String) -> Result<()> {
 async fn cmd_share_members(id: String) -> Result<()> {
     let client = client::DaemonClient::connect().await?;
     let me = client.whoami().await.ok();
-    let members = client.share_members(&id).await?;
-    if members.is_empty() {
+    let rows = client
+        .share_activity(&id)
+        .await?
+        .iter()
+        .map(idle::from_wire)
+        .collect::<Result<Vec<_>>>()?;
+    if rows.is_empty() {
         println!("share {id}: no auth state on disk");
         return Ok(());
     }
-    println!("{:<66} {:<8} ", "PEER_PUBKEY", "ROLE");
-    for (pubkey, role) in members {
-        let marker = if me.as_deref() == Some(&pubkey) {
-            "(self)"
-        } else {
-            ""
-        };
-        println!("{:<66} {:<8} {marker}", pubkey, role);
-    }
+    let timeout = client.share_idle_timeout(&id).await?;
+    let me = me.and_then(|h| auth::MemberId::from_hex(&h).ok());
+    let clock = client
+        .share_clock(&id)
+        .await
+        .ok()
+        .and_then(|w| skew::Estimate::from_wire(&w).ok());
+    print_members((timeout > 0).then_some(timeout), clock, &rows, me);
     Ok(())
+}
+
+/// The share-members table: the idle timeout, this node's clock if the
+/// other members' clocks say it is off (or, with a timeout, if it can't
+/// be checked), then each member's key, role and last-seen time.
+fn print_members(
+    idle_timeout: Option<u64>,
+    clock: Option<skew::Estimate>,
+    rows: &[idle::MemberActivity],
+    me: Option<auth::MemberId>,
+) {
+    match idle_timeout {
+        Some(t) => println!(
+            "Idle timeout: {} (members not seen for longer are removed; Owners never are)",
+            settings::format_duration(t)
+        ),
+        None => println!("Idle timeout: off"),
+    }
+    match clock {
+        Some(skew::Estimate::Skewed { offset, peers }) => println!(
+            "Clock: {} the other members' by {peers} of their clocks (offset {offset}s, \
+             tolerance {} minutes); idle members are not removed until it is fixed",
+            skew::describe_offset(offset),
+            skew::CLOCK_TOLERANCE_SECS / 60
+        ),
+        Some(skew::Estimate::TooFew { peers, need }) if idle_timeout.is_some() => println!(
+            "Clock: not checked ({peers} of the {need} members needed online); \
+             idle members are not removed until it is"
+        ),
+        _ => {}
+    }
+    let now = skew::wall_now();
+    println!("{:<66} {:<8} {:<10}", "PEER_PUBKEY", "ROLE", "LAST_SEEN");
+    for r in rows {
+        let (seen, marker) = if Some(r.member) == me {
+            ("now".to_string(), "(self)")
+        } else {
+            (lastseen::describe_ago(r.last_seen, now), "")
+        };
+        // AuthRole's Display ignores the width; pad a String instead.
+        let role = r.role.to_string();
+        println!(
+            "{:<66} {:<8} {:<10} {marker}",
+            r.member.to_hex(),
+            role,
+            seen
+        );
+    }
 }
 
 async fn cmd_share_revoke(id: String, peer_pubkey_hex: String) -> Result<()> {
@@ -410,16 +709,55 @@ async fn cmd_share_join(ticket_str: String, path: PathBuf) -> Result<()> {
     } else {
         std::env::current_dir()?.join(path)
     };
+    let idle = ticket::Ticket::decode(&ticket_str)
+        .ok()
+        .and_then(|t| t.settings)
+        .and_then(|s| s.idle_timeout_secs);
     let client = client::DaemonClient::connect().await?;
     let share_id = client.share_join(&ticket_str, &path).await?;
     println!("Joined share {share_id} at {}", path.display());
+    print_join_settings(idle);
     Ok(())
 }
 
+/// What a joiner agrees to: the share's idle timeout.
+fn print_join_settings(idle: Option<u64>) {
+    match idle {
+        Some(t) => println!(
+            "Idle timeout: {}. If this node isn't seen by the other members for longer, \
+             an Owner removes it from the share.",
+            settings::format_duration(t)
+        ),
+        None => println!("Idle timeout: off"),
+    }
+}
+
+async fn cmd_share_leave(id: String) -> Result<()> {
+    let client = client::DaemonClient::connect().await?;
+    client.share_leave(&id).await?;
+    println!("Left share {id}; its files stay in the share folder.");
+    println!(
+        "The daemon sends the leave until a member confirms it (across restarts), then \
+         forgets the share. Until then share-list shows it as leaving."
+    );
+    Ok(())
+}
+
+const STILL_LISTED: &str = "warning: this node left the share but no member has confirmed it yet; \
+     the other members still list you as a member until an Owner revokes you";
+
 async fn cmd_share_remove(id: String) -> Result<()> {
     let client = client::DaemonClient::connect().await?;
+    let leaving = client
+        .share_list()
+        .await?
+        .iter()
+        .any(|(i, _, _, role, _)| *i == id && role == LEAVING);
     client.share_remove(&id).await?;
     println!("Removed share {id}");
+    if leaving {
+        eprintln!("{STILL_LISTED}");
+    }
     Ok(())
 }
 
@@ -434,6 +772,7 @@ fn cmd_share_add_direct(
     name: String,
     path: PathBuf,
     role: ShareRole,
+    idle: Option<u64>,
 ) -> Result<()> {
     let _lock = lock_for_direct_write(&data_dir)?;
     let path = if path.is_absolute() {
@@ -459,6 +798,10 @@ fn cmd_share_add_direct(
     let mut auth_state = auth::AuthState::empty_for(group_id);
     auth_state.create_group(&identity, group_id)?;
     auth::save(&data_dir, &config.id, &auth_state)?;
+    if idle.is_some() {
+        let s = settings::set_idle_timeout(&auth_state, group_id, &identity, None, idle)?;
+        settings::save(&data_dir, &config.id, &s)?;
+    }
     config.save(&data_dir)?;
 
     println!("Added share {} ({})", config.id, config.name);
@@ -466,26 +809,116 @@ fn cmd_share_add_direct(
         "Auth group bootstrapped with {} as owner",
         identity.verifying_key().to_hex()
     );
+    if let Some(secs) = idle {
+        println!("Idle timeout: {}", settings::format_duration(secs));
+    }
+    Ok(())
+}
+
+fn cmd_share_set_direct(data_dir: PathBuf, id: String, idle: Option<u64>) -> Result<()> {
+    let _lock = lock_for_direct_write(&data_dir)?;
+    let configs = share::load_all(&data_dir)?;
+    let cfg = configs
+        .iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| anyhow!("share {id} not found"))?;
+    let identity = identity::load_or_create(&data_dir::identity_path(&data_dir))?;
+    let auth_state = daemon::load_share_auth(&data_dir, cfg)?;
+    let held = settings::load(&data_dir, &id)?;
+    let s = settings::set_idle_timeout(
+        &auth_state,
+        auth::group_id_for(&id),
+        &identity,
+        held.as_ref(),
+        idle,
+    )?;
+    settings::save(&data_dir, &id, &s)?;
+    println!("Share {id}: idle timeout {}", settings::describe(idle));
+    println!("The daemon sends the change to the members when it starts.");
+    Ok(())
+}
+
+fn cmd_share_prune_direct(
+    data_dir: PathBuf,
+    id: String,
+    limit: u64,
+    yes: bool,
+    ignore_clock: bool,
+) -> Result<()> {
+    let _lock = lock_for_direct_write(&data_dir)?;
+    let configs = share::load_all(&data_dir)?;
+    let cfg = configs
+        .iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| anyhow!("share {id} not found"))?;
+    let identity = identity::load_or_create(&data_dir::identity_path(&data_dir))?;
+    let group_id = auth::group_id_for(&id);
+    let mut auth_state = daemon::load_share_auth(&data_dir, cfg)?;
+    auth_state.require_owner(group_id, &identity)?;
+    let seen = lastseen::LastSeen::load(&data_dir, &id)?;
+    let me = auth::MemberId(*identity.verifying_key().as_bytes());
+    let rows = idle::activity(auth_state.members(group_id), &seen);
+    // No daemon here, so no clock samples: refused unless --ignore-clock.
+    prune_clock_gate(&id, None, yes, ignore_clock)?;
+    let due = idle::idle_members(&rows, me, limit, skew::wall_now());
+    if !confirm_prune(&id, limit, &due, yes)? {
+        return Ok(());
+    }
+    let targets: Vec<auth::MemberId> = due.iter().map(|d| d.member).collect();
+    let (epoch, _chunks) = daemon::remove_members(
+        &data_dir,
+        &id,
+        &identity,
+        &mut auth_state,
+        &targets,
+        crypto::load_or_create_keyring(&data_dir, &id)?.current_epoch(),
+        crypto::load_epoch_floor(&data_dir, &id),
+    )?;
+    println!(
+        "Removed {} member{} from share {id}; rotated the key to epoch {epoch}.",
+        targets.len(),
+        if targets.len() == 1 { "" } else { "s" }
+    );
+    println!(
+        "The new key is queued for the remaining members; the daemon sends it when it starts."
+    );
     Ok(())
 }
 
 fn cmd_share_list_direct(data_dir: PathBuf) -> Result<()> {
     let configs = share::load_all(&data_dir)?;
-    if configs.is_empty() {
+    let tombstones = tombstone::load_all(&data_dir);
+    if configs.is_empty() && tombstones.is_empty() {
         println!("No shares configured at {:?}", data_dir);
         return Ok(());
     }
-    println!("{:<18} {:<8} {:<20} PATH", "ID", "ROLE", "NAME");
-    for c in configs {
-        let role = format!("{:?}", c.role).to_lowercase();
-        println!(
-            "{:<18} {:<8} {:<20} {}",
-            c.id,
-            role,
-            truncate(&c.name, 20),
-            c.root_path.display()
-        );
+    let mut rows: Vec<(String, String, String, String)> = configs
+        .iter()
+        .map(|c| {
+            let role = if daemon::share_problem(&data_dir, c).is_some() {
+                BROKEN.to_string()
+            } else {
+                role_to_str(c.role).to_string()
+            };
+            (
+                c.id.clone(),
+                role,
+                c.name.clone(),
+                c.root_path.display().to_string(),
+            )
+        })
+        .collect();
+    for (t, _) in tombstones {
+        rows.retain(|r| r.0 != t.share.id);
+        rows.push((
+            t.share.id.clone(),
+            LEAVING.to_string(),
+            t.share.name.clone(),
+            t.share.root_path.display().to_string(),
+        ));
     }
+    rows.sort();
+    print_shares(rows);
     Ok(())
 }
 
@@ -567,13 +1000,10 @@ fn cmd_share_members_direct(data_dir: PathBuf, id: String) -> Result<()> {
     let me = identity::load_or_create(&data_dir::identity_path(&data_dir))
         .map(|k| auth::MemberId(*k.verifying_key().as_bytes()))
         .ok();
-    let mut members = auth_state.members(group_id);
-    members.sort_by_key(|(m, _)| m.0);
-    println!("{:<66} {:<8} ", "PEER_PUBKEY", "ROLE");
-    for (m, role) in members {
-        let marker = if Some(m) == me { "(self)" } else { "" };
-        println!("{:<66} {:<8} {marker}", m.to_hex(), role);
-    }
+    let seen = lastseen::LastSeen::load(&data_dir, &id).unwrap_or_default();
+    let rows = idle::activity(auth_state.members(group_id), &seen);
+    let timeout = settings::load(&data_dir, &id)?.and_then(|s| s.idle_timeout_secs);
+    print_members(timeout, None, &rows, me);
     Ok(())
 }
 
@@ -591,6 +1021,9 @@ fn cmd_share_revoke_direct(data_dir: PathBuf, id: String, peer_pubkey_hex: Strin
         return Err(anyhow!("share {id} has no auth state on disk"));
     }
     auth_state.require_owner(group_id, &identity)?;
+    if target == auth::MemberId(*identity.verifying_key().as_bytes()) {
+        return Err(anyhow!("to remove this node from a share, use share-leave"));
+    }
     if !auth_state.is_member(group_id, target) {
         return Err(anyhow!(
             "{} is not a current member of share {id}",
@@ -680,6 +1113,15 @@ fn cmd_share_invite_direct(
     }
     auth_state.add_member(&identity, group_id, invitee, auth_role)?;
     auth::save(&data_dir, &id, &auth_state)?;
+    // As in the daemon: a record whose author is no longer an Owner is
+    // signed again, or the joiner would refuse it.
+    let mut share_settings = settings::load(&data_dir, &id)?;
+    if let Some(again) =
+        settings::resign_if_stale(share_settings.as_ref(), &auth_state, group_id, &identity)
+    {
+        settings::save(&data_dir, &id, &again)?;
+        share_settings = Some(again);
+    }
 
     let ticket = ticket::Ticket {
         version: ticket::TICKET_VERSION,
@@ -691,6 +1133,7 @@ fn cmd_share_invite_direct(
         invitee_pubkey: invitee.0,
         role,
         inviter_addr: bootstrap::load_own_addr(&data_dir),
+        settings: share_settings,
     };
     let encoded = ticket.encode()?;
     eprintln!("# Send this string to the joining peer over a secure channel");
@@ -730,11 +1173,44 @@ fn cmd_share_join_direct(data_dir: PathBuf, ticket_str: String, path: PathBuf) -
         cfg.name,
         cfg.root_path.display()
     );
+    print_join_settings(ticket.settings.as_ref().and_then(|s| s.idle_timeout_secs));
+    Ok(())
+}
+
+fn cmd_share_leave_direct(data_dir: PathBuf, id: String) -> Result<()> {
+    let _lock = lock_for_direct_write(&data_dir)?;
+    if tombstone::exists(&data_dir, &id) {
+        println!("Already leaving share {id}.");
+        return Ok(());
+    }
+    let configs = share::load_all(&data_dir)?;
+    let cfg = configs
+        .iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| anyhow!("share {id} not found"))?;
+    let identity = identity::load_or_create(&data_dir::identity_path(&data_dir))?;
+    let mut auth_state = daemon::load_share_auth(&data_dir, cfg)?;
+    daemon::leave_share(&data_dir, cfg, &identity, &mut auth_state)
+        .with_context(|| format!("leaving share {id}"))?;
+    println!(
+        "Left share {id}; its files stay in {}.",
+        cfg.root_path.display()
+    );
+    println!(
+        "The daemon sends the leave when it next starts, until a member confirms it \
+         (across restarts), then forgets the share. Until then share-list shows it as leaving."
+    );
     Ok(())
 }
 
 fn cmd_share_remove_direct(data_dir: PathBuf, id: String) -> Result<()> {
     let _lock = lock_for_direct_write(&data_dir)?;
+    if tombstone::exists(&data_dir, &id) {
+        tombstone::remove(&data_dir, &id)?;
+        println!("Removed share {id}");
+        eprintln!("{STILL_LISTED}");
+        return Ok(());
+    }
     let configs = share::load_all(&data_dir)?;
     let root = configs
         .iter()
@@ -776,7 +1252,69 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod cli_tests {
     use super::Cli;
-    use clap::CommandFactory;
+    use clap::{CommandFactory, Parser};
+
+    /// share-prune with a skewed clock needs --yes and --ignore-clock.
+    #[test]
+    fn prune_refuses_a_skewed_clock_without_both_flags() {
+        use super::{prune_clock_gate, skew::Estimate};
+        let skewed = Some(Estimate::Skewed {
+            offset: -3 * 3600,
+            peers: 2,
+        });
+        for (yes, ignore) in [(false, false), (true, false), (false, true)] {
+            let err = prune_clock_gate("s", skewed, yes, ignore)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("3h 0m ahead of"), "{err}");
+            assert!(err.contains("--ignore-clock"), "{err}");
+        }
+        assert!(prune_clock_gate("s", skewed, true, true).unwrap());
+        let within = Some(Estimate::Within {
+            offset: 5,
+            peers: 2,
+        });
+        assert!(!prune_clock_gate("s", within, false, false).unwrap());
+        // A clock that can't be checked is refused the same way.
+        let unchecked = Some(Estimate::TooFew { peers: 0, need: 1 });
+        for clock in [unchecked, None] {
+            for (yes, ignore) in [(false, false), (true, false), (false, true)] {
+                let err = prune_clock_gate("s", clock, yes, ignore)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("can't be checked"), "{err}");
+                assert!(err.contains("It reads "), "{err}");
+                assert!(err.contains("--ignore-clock"), "{err}");
+            }
+            assert!(prune_clock_gate("s", clock, true, true).unwrap());
+        }
+        let err = prune_clock_gate("s", None, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no daemon"), "{err}");
+        let err = prune_clock_gate("s", unchecked, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("0 of the 1"), "{err}");
+        let cli = Cli::try_parse_from([
+            "rust-peerdup",
+            "share-prune",
+            "abc",
+            "--idle",
+            "30d",
+            "--yes",
+            "--ignore-clock",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            super::Cmd::SharePrune {
+                yes: true,
+                ignore_clock: true,
+                ..
+            }
+        ));
+    }
 
     /// The RPM's man page is made by help2man, which Fedora builds without
     /// locale support: non-ASCII in --help comes out as a page that is not

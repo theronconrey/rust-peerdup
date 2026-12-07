@@ -5,10 +5,16 @@ use crate::auth::{self, AuthRole, AuthState, MemberId, SignedOp};
 use crate::clock::{ClockOrdering, VectorClock};
 use crate::crypto::{self, InstallOutcome, KeyRing};
 use crate::epochs;
+use crate::idle::{self, MemberActivity};
+use crate::lastseen::{self, LastSeen, Presence};
 use crate::rotation::{self, SignedRotation, VerifyOutcome};
-use crate::share::{ShareConfig, ShareRole};
+use crate::settings::{self, SignedSettings, Timing};
+use crate::share::{self, ShareConfig, ShareRole};
 use crate::share_state::{self, PersistedState};
+use crate::skew::{self, ClockSamples, Estimate};
 use crate::ticket::{self, Ticket, TICKET_VERSION};
+use crate::tombstone::{self, Tombstone};
+use crate::topics::{self, Drain, Heard};
 use crate::transfer::{self, BlobCache, FileHash, Transfer, PEERDUP_DIR_NAME};
 use crate::wire::{self, ShareMsg};
 use anyhow::{anyhow, Context, Result};
@@ -43,6 +49,21 @@ const ROTATION_BUFFER_CAP: usize = 64;
 /// memo is cleared when the required epoch changes and when it fills.
 const REFUSED_MEMO_CAP: usize = 256;
 
+/// How often a share announces its version, auth log and pending rotations.
+const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long an Owner other than the share's designated rotator (its
+/// lowest-id Owner) waits before it mints the key a leave needs itself:
+/// six announce ticks. The designated rotator mints at once and re-sends
+/// its rotation every tick, so this rides out lost messages before a
+/// second Owner risks minting the same epoch (a fork, which fails closed:
+/// `try_install_rotation`), and bounds the stall when the designated
+/// rotator is offline.
+const LEAVE_ROTATE_GRACE: Duration = Duration::from_secs(60);
+
+/// The running shares' command senders, by share id.
+pub type SharesMap = Arc<Mutex<HashMap<String, mpsc::Sender<ShareCommand>>>>;
+
 /// Command sent from an IPC handler into the running share task. Each variant
 /// pairs a request with a `oneshot::Sender` for the reply, so per-share state
 /// (auth log, keyring, pending rotations) only mutates inside the share loop's
@@ -64,9 +85,61 @@ pub enum ShareCommand {
     Members {
         reply: oneshot::Sender<Result<Vec<(MemberId, AuthRole)>>>,
     },
+    /// Set the share's idle timeout (`None`: off). Owners only.
+    SetIdleTimeout {
+        secs: Option<u64>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    /// Every member with its role and last-seen time.
+    Activity {
+        reply: oneshot::Sender<Result<Vec<MemberActivity>>>,
+    },
+    /// Remove `members` in one batch with one rotation pass, if each is
+    /// still idle for longer than `idle` seconds (`share-prune`).
+    Prune {
+        idle: u64,
+        members: Vec<MemberId>,
+        /// Go ahead even if this node's clock looks wrong (`share-prune
+        /// --yes --ignore-clock`).
+        ignore_clock: bool,
+        reply: oneshot::Sender<Result<u64 /* new_epoch */>>,
+    },
+    /// This node's clock by the other members' (`skew.rs`).
+    Clock {
+        reply: oneshot::Sender<Result<Estimate>>,
+    },
+    /// Leave the share: author our own `Remove`, replace the share's state
+    /// with a tombstone, and send the `Remove` until a member confirms it.
+    Leave {
+        reply: oneshot::Sender<Result<()>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
+}
+
+/// The share loop's state for the idle timeout: the settings record, the
+/// last-seen times and the clock samples.
+struct IdleState {
+    settings: Option<SignedSettings>,
+    seen: LastSeen,
+    clock: ClockSamples,
+    /// When the share loop started, on the monotonic clock the samples use.
+    started: tokio::time::Instant,
+}
+
+impl IdleState {
+    fn timeout(&self) -> Option<u64> {
+        self.settings.as_ref().and_then(|s| s.idle_timeout_secs)
+    }
+
+    /// This node's clock by the fresh samples of the other current members.
+    fn clock_estimate(&self, auth_state: &AuthState, group_id: MemberId, me: MemberId) -> Estimate {
+        let mut others = member_ids(auth_state, group_id);
+        others.retain(|m| *m != me);
+        self.clock
+            .estimate(&others, skew::wall_now(), self.started.elapsed())
+    }
 }
 
 /// Apply an incoming `AuthOps` payload to the share's auth state. Persists
@@ -119,7 +192,7 @@ pub struct DaemonRuntime {
     pub access: Arc<Access>,
     /// `share_id -> mpsc tx for ShareCommand`. Populated when a share task is
     /// spawned, removed on shutdown / `share-remove`.
-    pub shares: Arc<Mutex<HashMap<String, mpsc::Sender<ShareCommand>>>>,
+    pub shares: SharesMap,
     /// All share tasks. The select loop in `serve()` polls this for
     /// unexpected exits; the IPC layer pushes new tasks here on
     /// `ShareAdd`/`ShareJoin`.
@@ -260,6 +333,195 @@ async fn seed_address_book(
     }
 }
 
+/// What a share's topic readers pass to its loop: where it was heard, and
+/// the payload, or `None` once the topic has closed.
+type HeardMsg = (Heard, Option<Vec<u8>>);
+
+/// A task that reads one gossip subscription into the share loop's
+/// channel. Aborted on drop, which drops the subscription with it.
+struct Reader(tokio::task::JoinHandle<()>);
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Read `sub` (labelled `heard`) into `tx` until it ends. p2panda-net
+/// closes a topic nobody reads, so every topic a share holds has one.
+fn read_topic(
+    mut sub: p2panda_net::gossip::GossipSubscription,
+    heard: Heard,
+    tx: mpsc::Sender<HeardMsg>,
+) -> Reader {
+    Reader(tokio::spawn(async move {
+        loop {
+            match sub.next().await {
+                Some(Ok(bytes)) => {
+                    if tx.send((heard, Some(bytes))).await.is_err() {
+                        return;
+                    }
+                }
+                Some(Err(e)) => tracing::debug!(error = %e, %heard, "gossip lag"),
+                None => {
+                    let _ = tx.send((heard, None)).await;
+                    return;
+                }
+            }
+        }
+    }))
+}
+
+/// The content topic a share loop is on: the epoch, the handle it
+/// publishes with, and its reader.
+struct ContentTopic {
+    epoch: u64,
+    handle: GossipHandle,
+    _reader: Reader,
+}
+
+/// Join the content topic of `epoch` (whose key is `key`): register the
+/// current members' interest in it, so gossip knows whom to join, and
+/// start reading it. The revoked are not members, so they are never
+/// registered; they can't derive the topic either.
+#[allow(clippy::too_many_arguments)]
+async fn join_content(
+    gossip: &Gossip,
+    address_book: &AddressBook,
+    data_dir: &Path,
+    config: &ShareConfig,
+    auth_state: &AuthState,
+    me_hex: &str,
+    epoch: u64,
+    key: &crypto::Key,
+    tx: &mpsc::Sender<HeardMsg>,
+) -> Result<ContentTopic> {
+    let topic = Topic::from(topics::content_topic(&config.topic, key).0);
+    let group_id = auth::group_id_for(&config.id);
+    seed_address_book(
+        address_book,
+        data_dir,
+        &config.id,
+        topic,
+        auth_state,
+        group_id,
+        me_hex,
+    )
+    .await;
+    let handle = gossip.stream(topic).await?;
+    let reader = read_topic(handle.subscribe(), Heard::Content { epoch }, tx.clone());
+    Ok(ContentTopic {
+        epoch,
+        handle,
+        _reader: reader,
+    })
+}
+
+/// A share's auth state, or why the share can't run: its `auth.log` no
+/// longer replays (an older version wrote an op this one refuses, such as
+/// the only Owner's self-removal, or the file is damaged), or it is empty.
+/// Only that share is affected; the error names it and says what to do.
+pub fn load_share_auth(data_dir: &Path, config: &ShareConfig) -> Result<AuthState> {
+    let fix = format!(
+        "remove it with `share-remove {}` and join again from a fresh ticket",
+        config.id
+    );
+    let state = auth::load(data_dir, &config.id).map_err(|e| {
+        anyhow!(
+            "share {} ({}) can't start: its auth.log doesn't replay: {e:#}; {fix}",
+            config.id,
+            config.name
+        )
+    })?;
+    if state.is_empty() {
+        // Without its Create op nobody is a member, and the first op that
+        // arrived over gossip would define the group. A share gets its log
+        // from share-add or from a ticket; anything else is damage.
+        return Err(anyhow!(
+            "share {} ({}) can't start: it has no auth log ({}); {fix}",
+            config.id,
+            config.name,
+            auth::auth_log_path(data_dir, &config.id).display()
+        ));
+    }
+    Ok(state)
+}
+
+/// Why `config`'s share can't run, for `share-list`; `None` if it can.
+pub fn share_problem(data_dir: &Path, config: &ShareConfig) -> Option<String> {
+    load_share_auth(data_dir, config)
+        .err()
+        .map(|e| format!("{e:#}"))
+}
+
+/// Spawn a task for a share this node is leaving: it sends the tombstone's
+/// ops until a member confirms (`tombstone_loop`). Registered in
+/// `runtime.shares` like a share, so `share-remove` can stop it.
+pub async fn spawn_tombstone_task(
+    rt: &DaemonRuntime,
+    tasks_guard: &mut JoinSet<Result<()>>,
+    tomb: Tombstone,
+    ops: AuthState,
+) -> Result<mpsc::Sender<ShareCommand>> {
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<ShareCommand>(32);
+    let gossip = rt.gossip.clone();
+    let address_book = rt.address_book.clone();
+    let access = rt.access.clone();
+    let shares = rt.shares.clone();
+    let data_dir = rt.data_dir.clone();
+    let id = tomb.share.id.clone();
+    tasks_guard.spawn(async move {
+        // Subscribed before anything connects, so no confirmation is missed.
+        let notices = access.removal_notices();
+        access
+            .set_members(&tomb.share.id, tomb.member_ids(), &[])
+            .await;
+        seed_tombstone_addresses(&address_book, &tomb).await;
+        tombstone_loop(
+            &tomb,
+            &ops,
+            &gossip,
+            None,
+            None,
+            &access,
+            &shares,
+            &data_dir,
+            &mut cmd_rx,
+            notices,
+        )
+        .await
+        .with_context(|| format!("leaving share {id}"))
+    });
+    Ok(cmd_tx)
+}
+
+/// The tombstone's peers: the inviter's address and every member's
+/// interest in the lobby and in the content topic we left from.
+async fn seed_tombstone_addresses(address_book: &AddressBook, tomb: &Tombstone) {
+    let mut topics = vec![Topic::from(tomb.share.topic.gossip_topic())];
+    if let Some(t) = tomb.content_topic {
+        topics.push(Topic::from(t.0));
+    }
+    if let Some(addr) = tomb.bootstrap.clone() {
+        if let Err(e) = address_book
+            .insert_node_info(NodeInfo::from(addr).bootstrap())
+            .await
+        {
+            tracing::warn!(error = ?e, share_id = %tomb.share.id, "could not add the bootstrap peer");
+        }
+    }
+    for member in tomb.member_ids() {
+        let Ok(node_id) = p2panda_core::VerifyingKey::from_bytes(&member.0) else {
+            continue;
+        };
+        for topic in &topics {
+            if let Err(e) = address_book.add_topic(node_id, *topic).await {
+                tracing::warn!(error = ?e, share_id = %tomb.share.id, "could not register a member's topic");
+            }
+        }
+    }
+}
+
 /// Spawn a share task for `config` and return the `mpsc::Sender<ShareCommand>`
 /// the IPC layer uses to drive it. The caller already holds the runtime's
 /// `tasks` lock (passed in to make the "check the shares map and spawn"
@@ -274,20 +536,7 @@ pub async fn spawn_share_task(
         Ok(k) => Arc::new(RwLock::new(k)),
         Err(e) => return Err(e.context("loading share keyring")),
     };
-    let auth_state = match auth::load(&rt.data_dir, &config.id) {
-        Ok(s) => s,
-        Err(e) => return Err(e.context("loading auth log")),
-    };
-    if auth_state.is_empty() {
-        // Without its Create op nobody is a member, and the first op that
-        // arrived over gossip would define the group. A share gets its log
-        // from share-add or from a ticket; anything else is damage.
-        return Err(anyhow!(
-            "share {} has no auth log ({}); remove it and join again from a fresh ticket",
-            config.id,
-            auth::auth_log_path(&rt.data_dir, &config.id).display()
-        ));
-    }
+    let auth_state = load_share_auth(&rt.data_dir, &config)?;
     let pending_rotations = match rotation::load_pending(&rt.data_dir, &config.id) {
         Ok(p) => p,
         Err(e) => {
@@ -302,6 +551,7 @@ pub async fn spawn_share_task(
     let access = rt.access.clone();
     let identity = rt.identity.clone();
     let data_dir = rt.data_dir.clone();
+    let shares = rt.shares.clone();
     let peer_id_hex = identity.verifying_key().to_hex();
     let share_id_for_ctx = config.id.clone();
 
@@ -312,6 +562,7 @@ pub async fn spawn_share_task(
             gossip,
             address_book,
             access,
+            shares,
             data_dir,
             peer_id_hex,
             identity,
@@ -339,8 +590,8 @@ pub async fn serve(
     let peer_id_hex = identity.verifying_key().to_hex();
     tracing::info!(peer_id = %peer_id_hex, share_count = configs.len(), "daemon starting");
 
+    let no_shares_at_start = configs.is_empty() && tombstone::load_all(&data_dir).is_empty();
     let rt = Arc::new(start_runtime(data_dir, identity, relays).await?);
-    let no_shares_at_start = configs.is_empty();
     if no_shares_at_start {
         tracing::warn!("no shares configured; daemon will idle. Add some with `peerdup share-add` (or via D-Bus).");
     }
@@ -348,16 +599,36 @@ pub async fn serve(
     {
         let mut shares = rt.shares.lock().await;
         let mut tasks = rt.tasks.lock().await;
-        for config in configs {
-            let share_id = config.id.clone();
-            match spawn_share_task(&rt, &mut tasks, config).await {
+        // Shares being left first: a tombstone wins over a share directory
+        // left behind by a leave that stopped half-way.
+        let tombstones = tombstone::load_all(&rt.data_dir);
+        for (tomb, ops) in tombstones {
+            let share_id = tomb.share.id.clone();
+            if let Some(cfg) = configs.iter().find(|c| c.id == share_id) {
+                if let Err(e) = drop_share_state(&rt.data_dir, cfg) {
+                    tracing::warn!(error = ?e, share_id = %share_id, "could not finish removing a share being left");
+                }
+            }
+            match spawn_tombstone_task(&rt, &mut tasks, tomb, ops).await {
                 Ok(tx) => {
                     shares.insert(share_id, tx);
                 }
                 Err(e) => {
-                    tracing::error!(error = ?e, share_id = %share_id,
-                        "could not spawn share task; skipping");
+                    tracing::error!(share_id = %share_id, "could not resume leaving the share: {e:#}")
                 }
+            }
+        }
+        for config in configs {
+            let share_id = config.id.clone();
+            if shares.contains_key(&share_id) {
+                continue;
+            }
+            match spawn_share_task(&rt, &mut tasks, config).await {
+                Ok(tx) => {
+                    shares.insert(share_id, tx);
+                }
+                // One clear line per share; the others start as usual.
+                Err(e) => tracing::error!(share_id = %share_id, "{e:#}"),
             }
         }
     }
@@ -501,6 +772,7 @@ async fn run_share(
     gossip: Gossip,
     address_book: AddressBook,
     access: Arc<Access>,
+    shares: SharesMap,
     data_dir: PathBuf,
     peer_id_hex: String,
     identity: SigningKey,
@@ -509,14 +781,16 @@ async fn run_share(
     pending_rotations: Vec<SignedRotation>,
     cmd_rx: mpsc::Receiver<ShareCommand>,
 ) -> Result<()> {
-    // Derived from the share's topic secret (never logged), or for a
-    // share made before ticket v4 from its topic string.
+    // The share's lobby (`topics.rs`): derived from its topic secret
+    // (never logged), or for a share made before ticket v4 from its topic
+    // string. Content travels on per-epoch topics derived from the keys.
     let topic = Topic::from(config.topic.gossip_topic());
     if config.topic.is_legacy() {
         tracing::warn!(
             share_id = %config.id,
-            "this share was made before random topics: its gossip topic derives from its \
-             name, which others can guess; re-create it with share-add to get a random one"
+            "this share was made before random topics: its lobby topic derives from its \
+             name, which others can guess (its content topics derive from its keys); \
+             re-create it with share-add to get a random one"
         );
     }
     tracing::info!(
@@ -539,6 +813,7 @@ async fn run_share(
                 gossip,
                 address_book,
                 access,
+                shares,
                 topic,
                 data_dir,
                 peer_id_hex,
@@ -566,6 +841,7 @@ async fn sync_loop(
     gossip: Gossip,
     address_book: AddressBook,
     access: Arc<Access>,
+    shares: SharesMap,
     topic: Topic,
     data_dir: PathBuf,
     peer_id_hex: String,
@@ -586,6 +862,31 @@ async fn sync_loop(
     let group_id = auth::group_id_for(&config.id);
     let mut rotation_buffer: Vec<SignedRotation> = Vec::new();
 
+    // We left, but the tombstone wasn't written (a leave stopped half-way):
+    // finish it.
+    let me_now = MemberId(*identity.verifying_key().as_bytes());
+    if auth_state.has_left(group_id, me_now) {
+        let notices = access.removal_notices();
+        leave_share(&data_dir, &config, &identity, &mut auth_state)?;
+        access.drop_blobs(&config.id);
+        let (tomb, ops) = tombstone::load(&data_dir, &config.id)?;
+        access.set_members(&config.id, tomb.member_ids(), &[]).await;
+        seed_tombstone_addresses(&address_book, &tomb).await;
+        return tombstone_loop(
+            &tomb,
+            &ops,
+            &gossip,
+            None,
+            None,
+            &access,
+            &shares,
+            &data_dir,
+            &mut cmd_rx,
+            notices,
+        )
+        .await;
+    }
+
     seed_address_book(
         &address_book,
         &data_dir,
@@ -597,11 +898,92 @@ async fn sync_loop(
     )
     .await;
     access
-        .set_members(&config.id, member_ids(&auth_state, group_id))
+        .set_members(
+            &config.id,
+            member_ids(&auth_state, group_id),
+            &auth_state.departed(group_id),
+        )
         .await;
-    let topic_handle = gossip.stream(topic).await?;
-    let mut sub = topic_handle.subscribe();
-    tracing::info!(share_id = %config.id, root = %root.display(), "sync started");
+    // Two kinds of topic (`topics.rs`): the lobby, which anyone who ever
+    // held a ticket can name, carries only key rotations and the auth ops
+    // needed to check them; everything else goes on the current epoch's
+    // content topic. Every topic is read by a task into `heard_rx`.
+    let (heard_tx, mut heard_rx) = mpsc::channel::<HeardMsg>(256);
+    let lobby = gossip.stream(topic).await?;
+    let _lobby_reader = read_topic(lobby.subscribe(), Heard::Lobby, heard_tx.clone());
+    let mut content = {
+        let (epoch, k) = {
+            let ring = key.read().await;
+            (ring.current_epoch(), *ring.current_key())
+        };
+        join_content(
+            &gossip,
+            &address_book,
+            &data_dir,
+            &config,
+            &auth_state,
+            &peer_id_hex,
+            epoch,
+            &k,
+            &heard_tx,
+        )
+        .await?
+    };
+    // The previous epoch's content topic, read (never written) for a
+    // short drain window after a move.
+    let mut draining: Option<(ContentTopic, Drain)> = None;
+    let mut told_lobby = false;
+    let me = MemberId(*identity.verifying_key().as_bytes());
+    tracing::info!(share_id = %config.id, root = %root.display(), epoch = content.epoch, "sync started");
+
+    // The idle timeout (`idle.rs`): the share's settings, the last-seen
+    // times, how long this node was away, and when this run started.
+    let timing = settings::timing();
+    if timing.seconds_unit {
+        tracing::warn!(share_id = %config.id,
+            "PEERDUP_TEST_IDLE_UNIT=seconds: idle timeouts run on test timing (test builds only)");
+    }
+    #[cfg(feature = "idle-test-hooks")]
+    {
+        if let Some(shift) = skew::test_clock_offset() {
+            tracing::warn!(share_id = %config.id, shift,
+                "PEERDUP_TEST_CLOCK_OFFSET: the idle timeout reads a shifted clock (test builds only)");
+        }
+    }
+    let started = tokio::time::Instant::now();
+    let mut idle_state = IdleState {
+        settings: settings::load(&data_dir, &config.id).unwrap_or_else(|e| {
+            tracing::warn!(error = ?e, share_id = %config.id,
+                "could not load the share's settings; the idle timeout is off until an Owner's record arrives");
+            None
+        }),
+        seen: LastSeen::load(&data_dir, &config.id).unwrap_or_else(|e| {
+            tracing::warn!(error = ?e, share_id = %config.id,
+                "could not load the last-seen times; starting afresh");
+            LastSeen::default()
+        }),
+        clock: ClockSamples::default(),
+        started,
+    };
+    let started_at = skew::wall_now();
+    let away: Option<u64> = idle_state
+        .seen
+        .heartbeat()
+        .map(|h| u64::try_from(started_at.saturating_sub(h)).unwrap_or(0));
+    idle_state
+        .seen
+        .sync_members(&member_ids(&auth_state, group_id), started_at);
+    if let Some(t) = idle_state.timeout() {
+        tracing::info!(share_id = %config.id, idle_timeout = %settings::format_duration(t),
+            "members not seen for longer than the idle timeout are removed by an Owner");
+    }
+    let mut fresh_view = false;
+    let mut presence_due = started;
+    let mut save_due = started;
+    let mut idle_tick = tokio::time::interval(timing.check_every);
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut idle_hold: Option<idle::Hold> = None;
+    let mut told_other_wire = false;
 
     let mut cache = BlobCache::load(&data_dir, &config.id);
     // The required epoch (`epochs`) is recomputed from the auth state and
@@ -625,7 +1007,7 @@ async fn sync_loop(
     };
     if let Some(s) = &state {
         publish_sync_announce(
-            &topic_handle,
+            &content.handle,
             s,
             &identity,
             group_id,
@@ -637,7 +1019,7 @@ async fn sync_loop(
 
     let (_watcher, watch_tx, mut watch_rx) =
         spawn_fs_watcher(&root).with_context(|| format!("watching {root:?}"))?;
-    let mut announce_tick = tokio::time::interval(Duration::from_secs(10));
+    let mut announce_tick = tokio::time::interval(ANNOUNCE_INTERVAL);
     announce_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     announce_tick.tick().await;
 
@@ -662,8 +1044,104 @@ async fn sync_loop(
     // memo was built under.
     let mut refused: HashSet<String> = HashSet::new();
     let mut refused_under = required_now(&auth_state, epoch_floor);
+    // Removals no key covers yet (a member left): since when, whether the
+    // wait was logged, and when to try again after a failed rotation.
+    let mut gap_since: Option<tokio::time::Instant> = None;
+    let mut told_wait = false;
+    let mut rotate_retry: Option<tokio::time::Instant> = None;
 
     loop {
+        // The keyring has a new epoch (minted here, or a rotation that
+        // arrived): content moves to its topic now, and the previous one
+        // is only read until its drain window ends.
+        let (have_epoch, have_key) = {
+            let ring = key.read().await;
+            (ring.current_epoch(), *ring.current_key())
+        };
+        if have_epoch != content.epoch {
+            match join_content(
+                &gossip,
+                &address_book,
+                &data_dir,
+                &config,
+                &auth_state,
+                &peer_id_hex,
+                have_epoch,
+                &have_key,
+                &heard_tx,
+            )
+            .await
+            {
+                Ok(next) => {
+                    let old = std::mem::replace(&mut content, next);
+                    tracing::info!(share_id = %config.id, from = old.epoch, to = content.epoch,
+                        "moved the share's gossip to the new key's content topic; the old one drains");
+                    // A drain still running for an older epoch ends here.
+                    draining = Some((old, Drain::new(std::time::Instant::now())));
+                    publish_auth_ops(&content.handle, &auth_state, &config.id).await;
+                }
+                Err(e) => tracing::warn!(error = ?e, share_id = %config.id,
+                    "could not join the new key's content topic; retrying"),
+            }
+        }
+        if draining
+            .as_ref()
+            .is_some_and(|(_, d)| d.over(std::time::Instant::now()))
+        {
+            if let Some((old, _)) = draining.take() {
+                tracing::info!(share_id = %config.id, epoch = old.epoch,
+                    "left the previous key's content topic");
+            }
+        }
+        // A member left and no key covers it yet: an Owner mints one, the
+        // designated rotator at once, the others after a grace period
+        // (`auto_rotation`). A revocation's key is minted with its Remove.
+        {
+            let have = key.read().await.current_epoch();
+            let gap_age = if auth_state.required_epoch() > have {
+                gap_since
+                    .get_or_insert_with(tokio::time::Instant::now)
+                    .elapsed()
+            } else {
+                gap_since = None;
+                told_wait = false;
+                Duration::ZERO
+            };
+            let buffered = rotation_buffer.iter().any(|r| r.epoch > have);
+            let may_try = rotate_retry.is_none_or(|t| tokio::time::Instant::now() >= t);
+            match auto_rotation(&auth_state, group_id, me, have, buffered, gap_age) {
+                AutoRotate::Now if may_try => {
+                    match auto_rotate(
+                        &config,
+                        &data_dir,
+                        &identity,
+                        &key,
+                        &auth_state,
+                        &mut pending_rotations,
+                    )
+                    .await
+                    {
+                        Ok(epoch) => {
+                            rotate_retry = None;
+                            tracing::info!(share_id = %config.id, epoch,
+                                "a member left: rotated the share key and queued it for the remaining members");
+                        }
+                        Err(e) => {
+                            rotate_retry = Some(tokio::time::Instant::now() + ANNOUNCE_INTERVAL);
+                            tracing::warn!(error = ?e, share_id = %config.id,
+                                "a member left, but rotating the share key failed; retrying");
+                        }
+                    }
+                }
+                AutoRotate::Wait if !told_wait => {
+                    told_wait = true;
+                    tracing::info!(share_id = %config.id, have, grace_secs = LEAVE_ROTATE_GRACE.as_secs(),
+                        "a member left; waiting for the share's first Owner to send the next key \
+                         (this node mints it if it hasn't arrived after the grace period)");
+                }
+                _ => {}
+            }
+        }
         // Whenever the keyring has advanced past the version we publish
         // (a revocation or rotation here, or a rotated key installed from
         // gossip), or a change waited for the key, publish now: the same
@@ -700,7 +1178,7 @@ async fn sync_loop(
             if let Some(s) = handle_published(
                 outcome,
                 &config.id,
-                &topic_handle,
+                &content.handle,
                 &identity,
                 group_id,
                 &auth_state,
@@ -729,20 +1207,125 @@ async fn sync_loop(
                     let k = key.read().await;
                     publish_current(&config, &transfer, &root, &data_dir, &peer_id_hex, &k, required, state.as_ref(), &mut cache).await
                 };
-                if let Some(s) = handle_published(outcome, &config.id, &topic_handle, &identity, group_id, &auth_state, required, &mut held_back).await {
+                if let Some(s) = handle_published(outcome, &config.id, &content.handle, &identity, group_id, &auth_state, required, &mut held_back).await {
                     state = Some(s);
                 }
             }
             _ = announce_tick.tick() => {
                 if let Some(s) = &state {
-                    publish_sync_announce(&topic_handle, s, &identity, group_id, &auth_state, required).await;
+                    publish_sync_announce(&content.handle, s, &identity, group_id, &auth_state, required).await;
                 }
-                publish_auth_ops(&topic_handle, &auth_state, &config.id).await;
-                publish_pending_rotations(&topic_handle, &pending_rotations, &config.id).await;
+                publish_auth_ops(&content.handle, &auth_state, &config.id).await;
+                // On the lobby: our rotations, and the ops that make us an
+                // Owner, so a member that missed them can check our
+                // rotations and follow us to the new content topic.
+                if !pending_rotations.is_empty() {
+                    publish_ops(&lobby, &auth_state.owner_grant_past(group_id, me), &config.id, "lobby auth ops").await;
+                    publish_pending_rotations(&lobby, &pending_rotations, &config.id).await;
+                }
+                if let Some(s) = &idle_state.settings {
+                    publish_msg(&content.handle, ShareMsg::Settings(s.clone()), &config.id, "settings").await;
+                }
+                // Members with an open connection through the gate are online.
+                let now = skew::wall_now();
+                for m in access.connected() {
+                    if auth_state.is_member(group_id, m) {
+                        idle_state.seen.observe(m, now, now);
+                    }
+                }
+                let tick_at = tokio::time::Instant::now();
+                if tick_at >= presence_due {
+                    presence_due = tick_at + timing.presence_every;
+                    let p = Presence::sign(&identity, group_id, now, idle_state.seen.view(timing.view_granularity));
+                    publish_msg(&content.handle, ShareMsg::Presence(p), &config.id, "presence").await;
+                }
+                if tick_at >= save_due {
+                    save_due = tick_at + timing.save_every;
+                    if let Err(e) = idle_state.seen.save(&data_dir, &config.id, now) {
+                        tracing::warn!(error = ?e, share_id = %config.id, "could not save the last-seen times");
+                    }
+                }
+            }
+            _ = idle_tick.tick() => {
+                let now = skew::wall_now();
+                let have = key.read().await.current_epoch();
+                // A record whose author is no longer an Owner is refused by
+                // anyone who hasn't accepted it yet: the designated Owner
+                // signs the same value again.
+                if auth_state.designated_owner(group_id) == Some(me) {
+                    if let Some(again) = settings::resign_if_stale(idle_state.settings.as_ref(), &auth_state, group_id, &identity) {
+                        match settings::save(&data_dir, &config.id, &again) {
+                            Ok(()) => {
+                                tracing::info!(share_id = %config.id,
+                                    "signed the share's settings again: their author is no longer an Owner");
+                                idle_state.settings = Some(again);
+                            }
+                            Err(e) => tracing::warn!(error = ?e, share_id = %config.id, "could not save the share's settings"),
+                        }
+                    }
+                }
+                idle_state.clock.retain_members(&member_ids(&auth_state, group_id));
+                let situation = idle::Situation {
+                    timeout: idle_state.timeout(),
+                    is_owner: auth_state.role_of(group_id, me) == Some(AuthRole::Owner),
+                    uptime: started.elapsed(),
+                    away,
+                    fresh_view,
+                    current_epoch: have,
+                    required_epoch: required,
+                    rotation_buffered: rotation_buffer.iter().any(|r| r.epoch > have),
+                    clock: idle_state.clock_estimate(&auth_state, group_id, me),
+                };
+                match idle::may_enforce(&situation, &timing) {
+                    Err(hold) => {
+                        // One line per share each time the reason changes;
+                        // the check runs again on the next tick.
+                        if idle_hold != Some(hold) {
+                            idle_hold = Some(hold);
+                            match hold {
+                                idle::Hold::ClockSkewed => tracing::warn!(
+                                    share_id = %config.id,
+                                    offset_secs = situation.clock.offset().unwrap_or(0),
+                                    tolerance_secs = skew::CLOCK_TOLERANCE_SECS,
+                                    "not removing idle members: by the other members' clocks this node's clock is {} theirs; fix the clock (is NTP running?)",
+                                    skew::describe_offset(situation.clock.offset().unwrap_or(0))),
+                                idle::Hold::ClockUnchecked => tracing::info!(
+                                    share_id = %config.id, clock = ?situation.clock,
+                                    "not removing idle members for now: too few members online to check this node's clock"),
+                                idle::Hold::BackFromAbsence | idle::Hold::KeyInFlight => tracing::info!(
+                                    share_id = %config.id, ?hold, "not removing idle members for now"),
+                                _ => tracing::debug!(share_id = %config.id, ?hold, "not removing idle members"),
+                            }
+                        }
+                    }
+                    Ok(idle::Enforce { timeout, offset }) => {
+                        idle_hold = None;
+                        let due = idle_due(&auth_state, group_id, me, &idle_state.seen, timeout, now, offset, &timing);
+                        if !due.is_empty() {
+                            let targets: Vec<MemberId> = due.iter().map(|d| d.member).collect();
+                            match remove_members_live(&config, &data_dir, &identity, &key, &mut auth_state, &mut pending_rotations, &targets, epoch_floor).await {
+                                Ok(epoch) => {
+                                    for d in &due {
+                                        tracing::info!(share_id = %config.id, member = %d.member.to_hex(),
+                                            last_seen = %lastseen::describe_time(d.last_seen),
+                                            idle_timeout = %settings::format_duration(timeout),
+                                            "removed an idle member");
+                                    }
+                                    tracing::info!(share_id = %config.id, removed = due.len(), epoch,
+                                        "rotated the share key once for the idle members removed");
+                                }
+                                Err(e) => tracing::warn!(error = ?e, share_id = %config.id, "removing idle members failed"),
+                            }
+                            access.set_members(&config.id, member_ids(&auth_state, group_id), &auth_state.departed(group_id)).await;
+                            idle_state.seen.sync_members(&member_ids(&auth_state, group_id), now);
+                        }
+                    }
+                }
             }
             Some(cmd) = cmd_rx.recv() => {
-                let exit = handle_share_command(
+                let next = handle_share_command(
                     cmd,
+                    &access,
                     &config,
                     &data_dir,
                     &identity,
@@ -750,31 +1333,144 @@ async fn sync_loop(
                     &mut auth_state,
                     &mut pending_rotations,
                     epoch_floor,
+                    &mut idle_state,
                 ).await;
-                if exit {
-                    access.remove_share(&config.id).await;
-                    return Ok(());
+                match next {
+                    AfterCommand::Continue => {}
+                    AfterCommand::Exit => {
+                        access.remove_share(&config.id).await;
+                        return Ok(());
+                    }
+                    AfterCommand::Leave(notices) => {
+                        // Nothing is fetched, published or applied from here
+                        // on; the share's state is gone, the tombstone stays.
+                        drop(fetch.take());
+                        access.drop_blobs(&config.id);
+                        let (tomb, ops) = tombstone::load(&data_dir, &config.id)?;
+                        // Keep the topics we are on (no leave and re-join);
+                        // the readers stop, the tombstone reads them itself.
+                        let ContentTopic { handle: content_handle, _reader: content_reader, .. } = content;
+                        drop((content_reader, _lobby_reader, draining));
+                        let content_handle = (tomb.content_topic.map(|t| Topic::from(t.0))
+                            == Some(content_handle.topic()))
+                            .then_some(content_handle);
+                        return tombstone_loop(
+                            &tomb,
+                            &ops,
+                            &gossip,
+                            Some(lobby),
+                            content_handle,
+                            &access,
+                            &shares,
+                            &data_dir,
+                            &mut cmd_rx,
+                            notices,
+                        )
+                        .await;
+                    }
                 }
                 // An invite or a revocation may have changed who's in.
-                access.set_members(&config.id, member_ids(&auth_state, group_id)).await;
+                access.set_members(&config.id, member_ids(&auth_state, group_id), &auth_state.departed(group_id)).await;
+                idle_state.seen.sync_members(&member_ids(&auth_state, group_id), skew::wall_now());
             }
-            item = sub.next() => {
-                let Some(item) = item else { break Ok(()) };
-                let payload = match item {
-                    Ok(p) => p,
-                    Err(e) => { tracing::debug!(error = %e, "gossip lag"); continue; }
-                };
-                let Some(msg) = wire::decode(&payload) else {
-                    tracing::debug!(share_id = %config.id, len = payload.len(), "ignoring a message that isn't wire v4");
+            Some((heard, item)) = heard_rx.recv() => {
+                let Some(payload) = item else {
+                    // The lobby or the current content topic closed: the
+                    // gossip layer is going away. An old topic's reader
+                    // ending is expected.
+                    if heard == Heard::Lobby || heard == (Heard::Content { epoch: content.epoch }) {
+                        break Ok(());
+                    }
                     continue;
                 };
+                let Some(msg) = wire::decode(&payload) else {
+                    match wire::foreign_version(&payload) {
+                        Some(theirs) if !told_other_wire => {
+                            told_other_wire = true;
+                            tracing::warn!(share_id = %config.id, theirs, ours = wire::WIRE_VERSION,
+                                "a member runs a rust-peerdup with another gossip wire format and can't sync \
+                                 with this node; every member must run the same version");
+                        }
+                        _ => tracing::debug!(share_id = %config.id, len = payload.len(), "ignoring a message that isn't wire v6"),
+                    }
+                    continue;
+                };
+                #[cfg(feature = "topic-test-hooks")]
+                tracing::info!(share_id = %config.id, topic = %heard, kind = topics::kind(&msg),
+                    "test hook: gossip message received");
+                // The lobby carries only rotations and auth ops; anything
+                // else there is from a node that doesn't follow the format.
+                if heard == Heard::Lobby && !topics::lobby_accepts(&msg) {
+                    if !told_lobby {
+                        told_lobby = true;
+                        tracing::warn!(share_id = %config.id, kind = topics::kind(&msg),
+                            "ignored a message on the share's lobby topic, which carries only key \
+                             rotations and auth ops (a member on another rust-peerdup version?)");
+                    }
+                    continue;
+                }
+                if heard == (Heard::Content { epoch: content.epoch }) {
+                    if let Some((_, d)) = draining.as_mut() {
+                        d.saw_new_topic(std::time::Instant::now());
+                    }
+                }
                 let ann = match msg {
                     ShareMsg::Announce(ann) => ann,
                     ShareMsg::AuthOps { ops } => {
+                        let before = auth_state.ops().len();
                         match apply_auth_ops(&mut auth_state, ops, &data_dir, &config.id) {
                             Ok(0) => {}
-                            Ok(_) => access.set_members(&config.id, member_ids(&auth_state, group_id)).await,
+                            Ok(_) => {
+                                access.set_members(&config.id, member_ids(&auth_state, group_id), &auth_state.departed(group_id)).await;
+                                // Authoring an op is activity; counted when the
+                                // op is first applied here.
+                                let now = skew::wall_now();
+                                let authors: Vec<MemberId> = auth_state.ops()[before..].iter().map(|op| op.author).collect();
+                                idle_state.seen.sync_members(&member_ids(&auth_state, group_id), now);
+                                for a in authors {
+                                    if auth_state.is_member(group_id, a) {
+                                        idle_state.seen.observe(a, now, now);
+                                    }
+                                }
+                            }
                             Err(e) => tracing::warn!(error = ?e, share_id = %config.id, "auth apply failed"),
+                        }
+                        continue;
+                    }
+                    ShareMsg::Presence(p) => {
+                        if p.sender == me {
+                            continue;
+                        }
+                        let now = skew::wall_now();
+                        // A member's signed send time is a clock sample
+                        // (`skew.rs`), even one too far ahead to count as
+                        // activity: that is how a slow clock here shows.
+                        let checked = p.verify_sender(&auth_state, group_id).map(|()| {
+                            idle_state.clock.record(p.sender, p.sent_at, idle_state.started.elapsed());
+                        }).and_then(|()| p.check_sent_at(now));
+                        match checked {
+                            Ok(()) => {
+                                p.apply(&mut idle_state.seen, &auth_state, group_id, now);
+                                fresh_view = true;
+                            }
+                            Err(e) => tracing::debug!(error = %e, share_id = %config.id,
+                                sender = %p.sender.to_hex(), "ignoring a presence message"),
+                        }
+                        continue;
+                    }
+                    ShareMsg::Settings(incoming) => {
+                        match settings::accept(idle_state.settings.as_ref(), &incoming, &auth_state, group_id) {
+                            Ok(true) => {
+                                if let Err(e) = settings::save(&data_dir, &config.id, &incoming) {
+                                    tracing::warn!(error = ?e, share_id = %config.id, "could not save the share's settings");
+                                }
+                                tracing::info!(share_id = %config.id, author = %incoming.author.to_hex(),
+                                    idle_timeout = %settings::describe(incoming.idle_timeout_secs),
+                                    "share settings changed");
+                                idle_state.settings = Some(incoming);
+                            }
+                            Ok(false) => {}
+                            Err(e) => tracing::debug!(error = %e, share_id = %config.id, "ignoring share settings"),
                         }
                         continue;
                     }
@@ -802,6 +1498,11 @@ async fn sync_loop(
                 if let Err(e) = ann.verify(&auth_state, group_id) {
                     tracing::warn!(error = %e, share_id = %config.id, provider = %ann.provider, "ignoring announce");
                     continue;
+                }
+                // A signed announce is activity, at the version's time.
+                if let Ok(signer) = MemberId::from_hex(&ann.provider) {
+                    let now = skew::wall_now();
+                    idle_state.seen.observe(signer, ann.timestamp.timestamp(), now);
                 }
                 if refused.contains(&ann.manifest) {
                     tracing::debug!(share_id = %config.id, manifest = %ann.manifest,
@@ -906,7 +1607,7 @@ async fn sync_loop(
                                 if let Err(e) = cache.save(&data_dir, &config.id) {
                                     tracing::warn!(error = ?e, "could not save blob cache");
                                 }
-                                publish_sync_announce(&topic_handle, &new_state, &identity, group_id, &auth_state, required).await;
+                                publish_sync_announce(&content.handle, &new_state, &identity, group_id, &auth_state, required).await;
                                 state = Some(new_state);
                             }
                             Err(e) => tracing::warn!(error = ?e, share_id = %config.id, "apply_remote failed"),
@@ -949,7 +1650,7 @@ async fn handle_published(
                 share_id,
                 have,
                 required,
-                "local change waits for the rotated key from a revocation; \
+                "local change waits for the share's next key (a member left or was revoked); \
                  it is published once the key arrives"
             );
             return None;
@@ -997,11 +1698,22 @@ async fn handle_published(
     Some(new_state)
 }
 
-/// Dispatch a `ShareCommand` against the share-loop's owned state. Returns
-/// `true` iff the loop should exit (Shutdown).
+/// What the share loop does after a command.
+enum AfterCommand {
+    Continue,
+    /// Shutdown: stop the share task.
+    Exit,
+    /// Left: the tombstone replaced the share's state; send it until a
+    /// member confirms. Carries the confirmation subscription, taken
+    /// before anything was sent.
+    Leave(tokio::sync::broadcast::Receiver<(MemberId, String)>),
+}
+
+/// Dispatch a `ShareCommand` against the share-loop's owned state.
 #[allow(clippy::too_many_arguments)]
 async fn handle_share_command(
     cmd: ShareCommand,
+    access: &Access,
     config: &ShareConfig,
     data_dir: &Path,
     identity: &SigningKey,
@@ -1009,7 +1721,8 @@ async fn handle_share_command(
     auth_state: &mut AuthState,
     pending_rotations: &mut Vec<SignedRotation>,
     epoch_floor: u64,
-) -> bool {
+    idle_state: &mut IdleState,
+) -> AfterCommand {
     match cmd {
         ShareCommand::Invite {
             invitee,
@@ -1027,10 +1740,75 @@ async fn handle_share_command(
                 auth_role,
                 suggested_role,
                 epoch_floor,
+                &mut idle_state.settings,
             )
             .await;
             let _ = reply.send(result);
-            false
+            AfterCommand::Continue
+        }
+        ShareCommand::SetIdleTimeout { secs, reply } => {
+            let group_id = auth::group_id_for(&config.id);
+            let result = settings::set_idle_timeout(
+                auth_state,
+                group_id,
+                identity,
+                idle_state.settings.as_ref(),
+                secs,
+            )
+            .and_then(|s| {
+                settings::save(data_dir, &config.id, &s)?;
+                Ok(s)
+            });
+            let result = result.map(|s| {
+                tracing::info!(share_id = %config.id,
+                    idle_timeout = %settings::describe(s.idle_timeout_secs),
+                    "changed the share's idle timeout; sending it to the members");
+                idle_state.settings = Some(s);
+            });
+            let _ = reply.send(result);
+            AfterCommand::Continue
+        }
+        ShareCommand::Activity { reply } => {
+            let group_id = auth::group_id_for(&config.id);
+            let rows = idle::activity(auth_state.members(group_id), &idle_state.seen);
+            let _ = reply.send(Ok(rows));
+            AfterCommand::Continue
+        }
+        ShareCommand::Clock { reply } => {
+            let group_id = auth::group_id_for(&config.id);
+            let me = MemberId(*identity.verifying_key().as_bytes());
+            let _ = reply.send(Ok(idle_state.clock_estimate(auth_state, group_id, me)));
+            AfterCommand::Continue
+        }
+        ShareCommand::Prune {
+            idle: limit,
+            members,
+            ignore_clock,
+            reply,
+        } => {
+            let group_id = auth::group_id_for(&config.id);
+            let me = MemberId(*identity.verifying_key().as_bytes());
+            let clock = idle_state.clock_estimate(auth_state, group_id, me);
+            let result = handle_prune(
+                config,
+                data_dir,
+                identity,
+                key,
+                auth_state,
+                pending_rotations,
+                &idle_state.seen,
+                limit,
+                &members,
+                PruneClock {
+                    estimate: clock,
+                    ignore: ignore_clock,
+                    now: skew::wall_now(),
+                },
+                epoch_floor,
+            )
+            .await;
+            let _ = reply.send(result);
+            AfterCommand::Continue
         }
         ShareCommand::Revoke { target, reply } => {
             let result = handle_revoke(
@@ -1045,7 +1823,7 @@ async fn handle_share_command(
             )
             .await;
             let _ = reply.send(result);
-            false
+            AfterCommand::Continue
         }
         ShareCommand::RotateKey { reply } => {
             let result = handle_rotate_key(
@@ -1059,20 +1837,340 @@ async fn handle_share_command(
             )
             .await;
             let _ = reply.send(result);
-            false
+            AfterCommand::Continue
         }
         ShareCommand::Members { reply } => {
             let group_id = auth::group_id_for(&config.id);
             let mut members = auth_state.members(group_id);
             members.sort_by_key(|(m, _)| m.0);
             let _ = reply.send(Ok(members));
-            false
+            AfterCommand::Continue
+        }
+        ShareCommand::Leave { reply } => {
+            let notices = access.removal_notices();
+            let result = leave_share(data_dir, config, identity, auth_state).map(|_| ());
+            let ok = result.is_ok();
+            let _ = reply.send(result);
+            if ok {
+                AfterCommand::Leave(notices)
+            } else {
+                AfterCommand::Continue
+            }
         }
         ShareCommand::Shutdown { reply } => {
             let _ = reply.send(());
-            true
+            AfterCommand::Exit
         }
     }
+}
+
+/// Leave `config`'s share: author and save this node's own `Remove`
+/// (unless it already left), write the tombstone, then delete the rest of
+/// the share's state here (`drop_share_state`). Shared by the daemon and
+/// direct mode. Refused for a non-member and for the only Owner
+/// (`AuthState::leave`), before anything is written.
+pub fn leave_share(
+    data_dir: &Path,
+    config: &ShareConfig,
+    identity: &SigningKey,
+    auth_state: &mut AuthState,
+) -> Result<Tombstone> {
+    let group_id = auth::group_id_for(&config.id);
+    let me = MemberId(*identity.verifying_key().as_bytes());
+    if !auth_state.has_left(group_id, me) {
+        auth_state.leave(identity, group_id)?;
+        auth::save(data_dir, &config.id, auth_state)?;
+    }
+    let tomb = tombstone::create(data_dir, config, auth_state, me)?;
+    drop_share_state(data_dir, config)?;
+    Ok(tomb)
+}
+
+/// Delete a share's state here, as `share-remove` does: its directory
+/// (config, keys, auth log, blob cache, version state) and the `.peerdup`
+/// shadow in its folder. The files in the folder stay.
+pub fn drop_share_state(data_dir: &Path, config: &ShareConfig) -> Result<()> {
+    if crate::data_dir::shares_dir(data_dir)
+        .join(&config.id)
+        .exists()
+    {
+        share::remove(data_dir, &config.id)?;
+    }
+    let shadow = config.root_path.join(PEERDUP_DIR_NAME);
+    if shadow.exists() {
+        if let Err(e) = std::fs::remove_dir_all(&shadow) {
+            tracing::warn!(error = %e, path = %shadow.display(), "could not remove the shadow dir");
+        }
+    }
+    Ok(())
+}
+
+/// One of the topics a tombstone sends on: the lobby, and the content
+/// topic of the epoch we left in.
+struct TombTopic {
+    topic: Topic,
+    heard: Heard,
+    handle: GossipHandle,
+    _reader: Reader,
+    /// Send every op here, or only our `Remove` (the lobby).
+    full: bool,
+}
+
+/// A left share's whole life here: send the tombstone's ops every announce
+/// tick, and nothing else (no content, no keys, no answers), until a node
+/// that was a member when we left tells us over an authenticated
+/// connection that it no longer lists us in this share
+/// (`access::removal_notices`). Then delete the tombstone, drop the
+/// share's gate entry and leave the topics (the handles are dropped). No
+/// timer: a Shutdown (daemon stopping, `share-remove`) ends it early and
+/// the tombstone stays for the next start.
+///
+/// Topics (`topics.rs`): every op on the content topic of the epoch we
+/// left in, where the members were; only our own `Remove` on the lobby,
+/// for a member that has already moved to a later epoch (it has the rest).
+/// A tombstone from before epoch topics has no content topic and sends
+/// everything on the lobby, as it did. `lobby` and `content` are handles
+/// the share loop already held, so a leave doesn't leave and re-join.
+#[allow(clippy::too_many_arguments)]
+async fn tombstone_loop(
+    tomb: &Tombstone,
+    ops: &AuthState,
+    gossip: &Gossip,
+    lobby: Option<GossipHandle>,
+    content: Option<GossipHandle>,
+    access: &Access,
+    shares: &SharesMap,
+    data_dir: &Path,
+    cmd_rx: &mut mpsc::Receiver<ShareCommand>,
+    mut notices: tokio::sync::broadcast::Receiver<(MemberId, String)>,
+) -> Result<()> {
+    use tokio::sync::broadcast::error::RecvError;
+    let id = tomb.share.id.as_str();
+    let members = tomb.member_ids();
+    access.set_members(id, members.clone(), &[]).await;
+    tracing::info!(share_id = %id, members = members.len(),
+        "left the share; sending the leave until a member confirms it");
+    let mut tick = tokio::time::interval(ANNOUNCE_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut listening = true;
+    // p2panda-net closes a topic nobody reads, so we read every topic and
+    // drop everything: a tombstone applies nothing.
+    let (tx, mut rx) = mpsc::channel::<HeardMsg>(64);
+    let mut lanes: Vec<TombTopic> = Vec::new();
+    let lobby_topic = Topic::from(tomb.share.topic.gossip_topic());
+    let lobby = match lobby {
+        Some(h) => h,
+        None => gossip.stream(lobby_topic).await?,
+    };
+    lanes.push(TombTopic {
+        topic: lobby_topic,
+        heard: Heard::Lobby,
+        _reader: read_topic(lobby.subscribe(), Heard::Lobby, tx.clone()),
+        handle: lobby,
+        full: tomb.content_topic.is_none(),
+    });
+    if let Some(t) = tomb.content_topic {
+        let topic = Topic::from(t.0);
+        let handle = match content {
+            Some(h) => h,
+            None => gossip.stream(topic).await?,
+        };
+        // The epoch isn't kept; the label is only for logs.
+        let heard = Heard::Content { epoch: 0 };
+        lanes.push(TombTopic {
+            topic,
+            heard,
+            _reader: read_topic(handle.subscribe(), heard, tx.clone()),
+            handle,
+            full: true,
+        });
+    }
+    // Our Remove is the last op of its own causal past.
+    let removal: Vec<SignedOp> = ops.ops().last().cloned().into_iter().collect();
+    let confirmed_by = loop {
+        tokio::select! {
+            // The first tick completes at once.
+            _ = tick.tick() => {
+                for lane in lanes.iter_mut() {
+                    let send: &[SignedOp] = if lane.full { ops.ops() } else { &removal };
+                    if !send_tombstone(&lane.handle, send, id).await {
+                        match gossip.stream(lane.topic).await {
+                            Ok(h) => {
+                                lane._reader = read_topic(h.subscribe(), lane.heard, tx.clone());
+                                lane.handle = h;
+                                tracing::info!(share_id = %id, topic = %lane.heard, "joined the share's topic again");
+                            }
+                            Err(e) => tracing::warn!(error = %e, share_id = %id, topic = %lane.heard,
+                                "could not join the share's topic again"),
+                        }
+                    }
+                }
+            }
+            Some(_) = rx.recv() => {}
+            notice = notices.recv(), if listening => match notice {
+                Ok((node, share)) if share == id && members.contains(&node) => break node,
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => listening = false,
+            },
+            Some(cmd) = cmd_rx.recv() => {
+                if reply_while_leaving(cmd, id) {
+                    access.remove_share(id).await;
+                    return Ok(());
+                }
+            }
+        }
+    };
+    access.remove_share(id).await;
+    shares.lock().await.remove(id);
+    tombstone::remove(data_dir, id)?;
+    tracing::info!(share_id = %id, member = %confirmed_by.to_hex(), root = %tomb.share.root_path.display(),
+        "the leave reached a member: left the share and removed its tombstone; its files stay");
+    Ok(())
+}
+
+/// Send some of a tombstone's ops once. `false` if the topic is gone (the
+/// caller joins it again).
+async fn send_tombstone(handle: &GossipHandle, ops: &[SignedOp], share_id: &str) -> bool {
+    let messages = match wire::ops_messages(ops) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(error = %e, share_id, "encoding the tombstone's ops failed");
+            return true;
+        }
+    };
+    for bytes in messages {
+        if let Err(e) = handle.publish(bytes).await {
+            tracing::debug!(error = %e, share_id, "the share's topic is closed");
+            return false;
+        }
+    }
+    true
+}
+
+/// Answer a command for a share being left: only Shutdown is honoured
+/// (returns `true`); Leave is already under way; everything else is
+/// refused.
+fn reply_while_leaving(cmd: ShareCommand, share_id: &str) -> bool {
+    let leaving =
+        || anyhow!("this node has left share {share_id}; it is waiting to reach a member");
+    match cmd {
+        ShareCommand::Invite { reply, .. } => {
+            let _ = reply.send(Err(leaving()));
+        }
+        ShareCommand::Revoke { reply, .. }
+        | ShareCommand::RotateKey { reply }
+        | ShareCommand::Prune { reply, .. } => {
+            let _ = reply.send(Err(leaving()));
+        }
+        ShareCommand::SetIdleTimeout { reply, .. } => {
+            let _ = reply.send(Err(leaving()));
+        }
+        ShareCommand::Activity { reply } => {
+            let _ = reply.send(Err(leaving()));
+        }
+        ShareCommand::Clock { reply } => {
+            let _ = reply.send(Err(leaving()));
+        }
+        ShareCommand::Members { reply } => {
+            let _ = reply.send(Err(leaving()));
+        }
+        ShareCommand::Leave { reply } => {
+            let _ = reply.send(Ok(()));
+        }
+        ShareCommand::Shutdown { reply } => {
+            let _ = reply.send(());
+            return true;
+        }
+    }
+    false
+}
+
+/// What an Owner's share loop does about removals no key covers yet.
+#[derive(Debug, PartialEq, Eq)]
+enum AutoRotate {
+    /// No gap, not an Owner, or the gap is a revocation's (its Owner
+    /// minted the key with the Remove; it is on its way).
+    Nothing,
+    /// Another Owner is expected to mint it (or a rotation for a later
+    /// epoch is buffered, so the missing one is on its way).
+    Wait,
+    /// Mint the missing epochs now.
+    Now,
+}
+
+/// Should this node mint the key a leave needs? Only when its keyring is
+/// behind `AuthState::required_epoch`, it is an Owner, the uncovered
+/// removals are leaves (`uncovered_removals_are_leaves`), and no rotation
+/// for a later epoch is buffered. The designated rotator, the current
+/// Owner with the lowest `MemberId`, mints at once; the other Owners only
+/// once the gap has lasted `LEAVE_ROTATE_GRACE`. A fork, if two still mint
+/// the same epoch, fails closed through the epoch floor. The floor itself
+/// is left out: healing a fork stays a manual `share-rotate-key`.
+fn auto_rotation(
+    auth_state: &AuthState,
+    group_id: MemberId,
+    me: MemberId,
+    current_epoch: u64,
+    rotation_buffered: bool,
+    gap_age: Duration,
+) -> AutoRotate {
+    let required = auth_state.required_epoch();
+    if current_epoch >= required {
+        return AutoRotate::Nothing;
+    }
+    if auth_state.role_of(group_id, me) != Some(AuthRole::Owner) {
+        return AutoRotate::Nothing;
+    }
+    if !auth_state.uncovered_removals_are_leaves(required - current_epoch) {
+        return AutoRotate::Nothing;
+    }
+    if rotation_buffered {
+        return AutoRotate::Wait;
+    }
+    if auth_state.designated_owner(group_id) == Some(me) || gap_age >= LEAVE_ROTATE_GRACE {
+        AutoRotate::Now
+    } else {
+        AutoRotate::Wait
+    }
+}
+
+/// Mint epochs until the keyring meets `AuthState::required_epoch`, each
+/// sent to the other current members like a revocation's. Several leaves
+/// before a rotation need several epochs: keys are installed in order.
+/// Returns the new epoch.
+async fn auto_rotate(
+    config: &ShareConfig,
+    data_dir: &Path,
+    identity: &SigningKey,
+    key: &Arc<RwLock<KeyRing>>,
+    auth_state: &AuthState,
+    pending_rotations: &mut Vec<SignedRotation>,
+) -> Result<u64> {
+    let group_id = auth::group_id_for(&config.id);
+    let me = MemberId(*identity.verifying_key().as_bytes());
+    let mut others = member_ids(auth_state, group_id);
+    others.retain(|m| *m != me);
+    others.sort_by_key(|m| m.0);
+    let target = auth_state.required_epoch();
+    let mut epoch = key.read().await.current_epoch();
+    let mut result = Ok(epoch);
+    while epoch < target {
+        match rotation::mint_and_queue(data_dir, &config.id, identity, group_id, &others) {
+            Ok((e, chunks)) => {
+                pending_rotations.extend(chunks);
+                epoch = e;
+                result = Ok(e);
+            }
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    // Reload even after a failure part-way: keys.bin may have advanced.
+    let fresh = crypto::load_or_create_keyring(data_dir, &config.id)?;
+    *key.write().await = fresh;
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1086,6 +2184,7 @@ async fn handle_invite(
     auth_role: AuthRole,
     suggested_role: ShareRole,
     epoch_floor: u64,
+    share_settings: &mut Option<SignedSettings>,
 ) -> Result<String> {
     suggested_role.ensure_encrypted()?;
     let group_id = auth::group_id_for(&config.id);
@@ -1109,6 +2208,14 @@ async fn handle_invite(
     }
     auth_state.add_member(identity, group_id, invitee, auth_role)?;
     auth::save(data_dir, &config.id, auth_state)?;
+    // The settings travel in the ticket; the joiner refuses a record whose
+    // author is no longer an Owner, so sign such a one again first.
+    if let Some(again) =
+        settings::resign_if_stale(share_settings.as_ref(), auth_state, group_id, identity)
+    {
+        settings::save(data_dir, &config.id, &again)?;
+        *share_settings = Some(again);
+    }
 
     let exported = {
         let k = key.read().await;
@@ -1124,6 +2231,7 @@ async fn handle_invite(
         invitee_pubkey: invitee.0,
         role: suggested_role,
         inviter_addr: crate::bootstrap::load_own_addr(data_dir),
+        settings: share_settings.clone(),
     };
     let _ = ticket::TICKET_VERSION; // touch to keep the import live
     ticket.encode()
@@ -1145,6 +2253,9 @@ async fn handle_revoke(
         return Err(anyhow!("share {} has no auth state on disk", config.id));
     }
     auth_state.require_owner(group_id, identity)?;
+    if target == MemberId(*identity.verifying_key().as_bytes()) {
+        return Err(anyhow!("to remove this node from a share, use share-leave"));
+    }
     if !auth_state.is_member(group_id, target) {
         return Err(anyhow!(
             "{} is not a current member of share {}",
@@ -1214,6 +2325,238 @@ async fn handle_rotate_key(
     *key.write().await = fresh;
     pending_rotations.extend(chunks);
     Ok(new_epoch)
+}
+
+/// Members this node removes now for being idle: the designated Owner at
+/// the timeout, any other Owner a grace period later (`idle::limit_for`),
+/// each idle by this node's clock (`now`) and by the other members'
+/// (`now + offset`, `idle::idle_by_both_clocks`).
+#[allow(clippy::too_many_arguments)]
+fn idle_due(
+    auth_state: &AuthState,
+    group_id: MemberId,
+    me: MemberId,
+    seen: &LastSeen,
+    timeout: u64,
+    now: i64,
+    offset: i64,
+    timing: &Timing,
+) -> Vec<idle::Idle> {
+    let designated = auth_state.designated_owner(group_id) == Some(me);
+    let limit = idle::limit_for(timeout, designated, timing);
+    let rows = idle::activity(auth_state.members(group_id), seen);
+    idle::idle_by_both_clocks(&rows, me, limit, now, offset)
+}
+
+/// Remove `targets` in one batch, as `share-prune` and the idle timeout
+/// do: one signed `Remove` each, then the key epochs those removals need
+/// (one per removal, `AuthState::required_epoch`), all minted after every
+/// `Remove` is applied, so each new key goes only to the members that
+/// remain. That is one rotation pass, never a key sent to a member that
+/// the same batch removes, and nothing left for `auto_rotation` to fill
+/// (a revocation's gap is never auto-filled anyway). Refused before
+/// anything is signed when the keyring is behind: a leave's or another
+/// Owner's revocation's key is on its way, and minting now would fork
+/// that epoch (`epochs::check_mint`). Shared by the daemon and direct
+/// mode. Returns the new epoch and the rotation chunks (also queued in
+/// `pending_rotations/`).
+pub fn remove_members(
+    data_dir: &Path,
+    share_id: &str,
+    identity: &SigningKey,
+    auth_state: &mut AuthState,
+    targets: &[MemberId],
+    current_epoch: u64,
+    epoch_floor: u64,
+) -> Result<(u64, Vec<SignedRotation>)> {
+    let group_id = auth::group_id_for(share_id);
+    if auth_state.is_empty() {
+        return Err(anyhow!("share {share_id} has no auth state on disk"));
+    }
+    auth_state.require_owner(group_id, identity)?;
+    let me = MemberId(*identity.verifying_key().as_bytes());
+    let mut targets = targets.to_vec();
+    targets.sort();
+    targets.dedup();
+    if targets.is_empty() {
+        return Err(anyhow!("no member to remove"));
+    }
+    for t in &targets {
+        if *t == me {
+            return Err(anyhow!("to remove this node from a share, use share-leave"));
+        }
+        if !auth_state.is_member(group_id, *t) {
+            return Err(anyhow!(
+                "{} is not a current member of share {share_id}",
+                t.to_hex()
+            ));
+        }
+    }
+    let n = targets.len() as u64;
+    // As for one revocation (`handle_revoke`), for n: the n keys minted
+    // below must satisfy the required epoch after the n removals.
+    epochs::check_mint(
+        current_epoch + n - 1,
+        epochs::required(auth_state.required_epoch() + n, epoch_floor),
+    )?;
+    let mut removed = Ok(());
+    for t in &targets {
+        if let Err(e) = auth_state.remove_member(identity, group_id, *t) {
+            removed = Err(e);
+            break;
+        }
+    }
+    // Saved and covered by keys even if a later Remove failed: a Remove
+    // without its key would hold the share back (`epochs::may_encrypt`).
+    auth::save(data_dir, share_id, auth_state)?;
+    let mut remaining = member_ids(auth_state, group_id);
+    remaining.retain(|m| *m != me);
+    remaining.sort();
+    let target = epochs::required(auth_state.required_epoch(), epoch_floor);
+    let mut epoch = current_epoch;
+    let mut chunks = Vec::new();
+    while epoch < target {
+        let (e, c) = rotation::mint_and_queue(data_dir, share_id, identity, group_id, &remaining)?;
+        epoch = e;
+        chunks.extend(c);
+    }
+    removed?;
+    Ok((epoch, chunks))
+}
+
+/// `remove_members` from the share loop: the in-memory keyring and the
+/// rotation queue follow what it wrote.
+#[allow(clippy::too_many_arguments)]
+async fn remove_members_live(
+    config: &ShareConfig,
+    data_dir: &Path,
+    identity: &SigningKey,
+    key: &Arc<RwLock<KeyRing>>,
+    auth_state: &mut AuthState,
+    pending_rotations: &mut Vec<SignedRotation>,
+    targets: &[MemberId],
+    epoch_floor: u64,
+) -> Result<u64> {
+    let current = key.read().await.current_epoch();
+    let result = remove_members(
+        data_dir,
+        &config.id,
+        identity,
+        auth_state,
+        targets,
+        current,
+        epoch_floor,
+    );
+    // Reload even after a failure part-way: keys.bin may have advanced.
+    let fresh = crypto::load_or_create_keyring(data_dir, &config.id)?;
+    *key.write().await = fresh;
+    match result {
+        Ok((epoch, chunks)) => {
+            pending_rotations.extend(chunks);
+            Ok(epoch)
+        }
+        Err(e) => {
+            // Whatever was minted before the failure is queued on disk.
+            if let Ok(queued) = rotation::load_pending(data_dir, &config.id) {
+                *pending_rotations = queued;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// How `share-prune` treats this node's clock.
+#[derive(Debug, Clone, Copy)]
+struct PruneClock {
+    estimate: Estimate,
+    /// `--ignore-clock`: go ahead even if the clock looks wrong.
+    ignore: bool,
+    /// This node's wall clock.
+    now: i64,
+}
+
+/// `share-prune`: remove `members` in one batch if each is still idle for
+/// longer than `limit` seconds in this node's view (Owners and this node
+/// never are). The CLI listed them from the same view and asked first.
+/// With a skewed clock, or too few members online to check it, it
+/// refuses unless told to ignore the clock; with the clock in step, each
+/// member must be idle by both clocks.
+#[allow(clippy::too_many_arguments)]
+async fn handle_prune(
+    config: &ShareConfig,
+    data_dir: &Path,
+    identity: &SigningKey,
+    key: &Arc<RwLock<KeyRing>>,
+    auth_state: &mut AuthState,
+    pending_rotations: &mut Vec<SignedRotation>,
+    seen: &LastSeen,
+    limit: u64,
+    members: &[MemberId],
+    clock: PruneClock,
+    epoch_floor: u64,
+) -> Result<u64> {
+    let group_id = auth::group_id_for(&config.id);
+    auth_state.require_owner(group_id, identity)?;
+    let me = MemberId(*identity.verifying_key().as_bytes());
+    let now = clock.now;
+    let rows = idle::activity(auth_state.members(group_id), seen);
+    let due = match clock.estimate {
+        Estimate::Within { offset, .. } => idle::idle_by_both_clocks(&rows, me, limit, now, offset),
+        Estimate::Skewed { offset, .. } if !clock.ignore => {
+            return Err(anyhow!(
+                "by the other members' clocks this node's clock is {} theirs \
+                 (more than {} minutes); nothing removed. Fix the clock, or run \
+                 share-prune with --yes --ignore-clock",
+                skew::describe_offset(offset),
+                skew::CLOCK_TOLERANCE_SECS / 60
+            ));
+        }
+        Estimate::TooFew { peers, need } if !clock.ignore => {
+            return Err(anyhow!(
+                "this node's clock can't be checked: {peers} of the {need} other members \
+                 needed are online. It reads {}; nothing removed. Check the clock, then run \
+                 share-prune with --yes --ignore-clock",
+                lastseen::describe_time(Some(now))
+            ));
+        }
+        Estimate::Skewed { offset, .. } => {
+            tracing::warn!(share_id = %config.id, offset_secs = offset,
+                "share-prune --ignore-clock: pruning by this node's clock, which the other members' say is {} theirs",
+                skew::describe_offset(offset));
+            idle::idle_members(&rows, me, limit, now)
+        }
+        Estimate::TooFew { .. } => {
+            tracing::warn!(share_id = %config.id,
+                "share-prune --ignore-clock: too few members online to check this node's clock; pruning by it");
+            idle::idle_members(&rows, me, limit, now)
+        }
+    };
+    for m in members {
+        if !due.iter().any(|d| d.member == *m) {
+            return Err(anyhow!(
+                "{} is not idle for longer than {} (seen since, an Owner, or not a member); \
+                 run share-prune again",
+                m.to_hex(),
+                settings::format_duration(limit)
+            ));
+        }
+    }
+    let epoch = remove_members_live(
+        config,
+        data_dir,
+        identity,
+        key,
+        auth_state,
+        pending_rotations,
+        members,
+        epoch_floor,
+    )
+    .await?;
+    for d in due.iter().filter(|d| members.contains(&d.member)) {
+        tracing::info!(share_id = %config.id, member = %d.member.to_hex(),
+            last_seen = %lastseen::describe_time(d.last_seen), "pruned an idle member");
+    }
+    Ok(epoch)
 }
 
 #[derive(Debug, Clone)]
@@ -1975,6 +3318,38 @@ async fn publish_sync_announce(
     }
 }
 
+/// Publish one message on the share's content topic.
+async fn publish_msg(handle: &GossipHandle, msg: ShareMsg, share_id: &str, what: &str) {
+    debug_assert_eq!(topics::lane_of(&msg), topics::Lane::Content);
+    match wire::encode(msg) {
+        Ok(bytes) => {
+            if let Err(e) = handle.publish(bytes).await {
+                tracing::warn!(error = %e, share_id, "gossip publish ({what}) failed");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, share_id, "encoding {what} failed"),
+    }
+}
+
+/// Publish `ops` (some of the auth log) on `handle`'s topic.
+async fn publish_ops(handle: &GossipHandle, ops: &[SignedOp], share_id: &str, what: &str) {
+    if ops.is_empty() {
+        return;
+    }
+    let messages = match wire::ops_messages(ops) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(error = %e, share_id, "encoding {what} failed");
+            return;
+        }
+    };
+    for bytes in messages {
+        if let Err(e) = handle.publish(bytes).await {
+            tracing::warn!(error = %e, share_id, "gossip publish ({what}) failed");
+        }
+    }
+}
+
 async fn publish_auth_ops(handle: &GossipHandle, auth_state: &AuthState, share_id: &str) {
     if auth_state.is_empty() {
         return;
@@ -2312,6 +3687,7 @@ mod tests {
             AuthRole::Writer,
             ShareRole::Sync,
             0,
+            &mut None,
         )
         .await
         .unwrap();
@@ -2339,6 +3715,7 @@ mod tests {
             AuthRole::Writer,
             ShareRole::Sync,
             0,
+            &mut None,
         )
         .await
         .unwrap();
@@ -2629,6 +4006,7 @@ mod tests {
             AuthRole::Reader,
             ShareRole::Sync,
             0,
+            &mut None,
         )
         .await
         .unwrap();
@@ -2745,6 +4123,7 @@ mod tests {
             AuthRole::Writer,
             ShareRole::Sync,
             0,
+            &mut None,
         )
         .await
         .unwrap_err()
@@ -2779,6 +4158,310 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    fn add(
+        state: &mut AuthState,
+        owner: &SigningKey,
+        group: MemberId,
+        m: &SigningKey,
+        r: AuthRole,
+    ) {
+        state.add_member(owner, group, me_of(m), r).unwrap();
+    }
+
+    /// A Reader leaves: the Owner mints epoch 2 for the remaining members
+    /// (not the leaver), and then has nothing left to do. Two more leaves
+    /// before a rotation need two more epochs.
+    #[tokio::test]
+    async fn an_owner_rotates_once_a_member_leaves() {
+        let (td, config, identity, mut auth_state, key) = bootstrap("leave-rotate");
+        let group = group_id_for(&config.id);
+        let (writer, reader) = (SigningKey::generate(), SigningKey::generate());
+        add(&mut auth_state, &identity, group, &writer, AuthRole::Writer);
+        add(&mut auth_state, &identity, group, &reader, AuthRole::Reader);
+        auth_state.leave(&reader, group).unwrap();
+        assert_eq!(auth_state.required_epoch(), 2);
+        let me = me_of(&identity);
+        assert_eq!(
+            auto_rotation(&auth_state, group, me, 1, false, Duration::ZERO),
+            AutoRotate::Now
+        );
+
+        let mut pending = Vec::new();
+        let epoch = auto_rotate(
+            &config,
+            td.path(),
+            &identity,
+            &key,
+            &auth_state,
+            &mut pending,
+        )
+        .await
+        .unwrap();
+        assert_eq!(epoch, 2);
+        assert_eq!(key.read().await.current_epoch(), 2);
+        assert_eq!(pending.len(), 1);
+        match rotation::verify_and_decrypt(&pending[0], &auth_state, group, &writer) {
+            VerifyOutcome::OkForUs(k) => {
+                assert_eq!(&k, key.read().await.key_for_epoch(2).unwrap())
+            }
+            other => panic!("expected OkForUs, got {other:?}"),
+        }
+        assert!(matches!(
+            rotation::verify_and_decrypt(&pending[0], &auth_state, group, &reader),
+            VerifyOutcome::NotForUs
+        ));
+        assert_eq!(
+            auto_rotation(&auth_state, group, me, 2, false, Duration::ZERO),
+            AutoRotate::Nothing
+        );
+
+        let (r2, r3) = (SigningKey::generate(), SigningKey::generate());
+        add(&mut auth_state, &identity, group, &r2, AuthRole::Reader);
+        add(&mut auth_state, &identity, group, &r3, AuthRole::Reader);
+        auth_state.leave(&r2, group).unwrap();
+        auth_state.leave(&r3, group).unwrap();
+        assert_eq!(
+            auto_rotation(&auth_state, group, me, 2, false, Duration::ZERO),
+            AutoRotate::Now
+        );
+        let epoch = auto_rotate(
+            &config,
+            td.path(),
+            &identity,
+            &key,
+            &auth_state,
+            &mut pending,
+        )
+        .await
+        .unwrap();
+        assert_eq!(epoch, 4);
+        assert_eq!(pending.len(), 3);
+        assert_eq!(
+            rotation::load_pending(td.path(), &config.id).unwrap().len(),
+            3
+        );
+    }
+
+    #[test]
+    fn a_non_owner_never_rotates_for_a_leave() {
+        let (_td, config, identity, mut auth_state, _key) = bootstrap("leave-writer");
+        let group = group_id_for(&config.id);
+        let (writer, reader) = (SigningKey::generate(), SigningKey::generate());
+        add(&mut auth_state, &identity, group, &writer, AuthRole::Writer);
+        add(&mut auth_state, &identity, group, &reader, AuthRole::Reader);
+        auth_state.leave(&reader, group).unwrap();
+        for age in [Duration::ZERO, LEAVE_ROTATE_GRACE * 10] {
+            for m in [&writer, &reader] {
+                assert_eq!(
+                    auto_rotation(&auth_state, group, me_of(m), 1, false, age),
+                    AutoRotate::Nothing
+                );
+            }
+        }
+    }
+
+    /// Two Owners: the one with the lower id rotates at once, the other
+    /// only after the grace period. Neither mints while a rotation for a
+    /// later epoch is buffered (the missing one is on its way).
+    #[test]
+    fn the_lowest_owner_rotates_first_and_the_others_wait() {
+        let (_td, config, identity, mut auth_state, _key) = bootstrap("leave-order");
+        let group = group_id_for(&config.id);
+        let (owner2, reader) = (SigningKey::generate(), SigningKey::generate());
+        add(&mut auth_state, &identity, group, &owner2, AuthRole::Owner);
+        add(&mut auth_state, &identity, group, &reader, AuthRole::Reader);
+        auth_state.leave(&reader, group).unwrap();
+        let (low, high) = {
+            let (a, b) = (me_of(&identity), me_of(&owner2));
+            (a.min(b), a.max(b))
+        };
+        let decide = |m, buffered, age| auto_rotation(&auth_state, group, m, 1, buffered, age);
+        assert_eq!(decide(low, false, Duration::ZERO), AutoRotate::Now);
+        assert_eq!(decide(high, false, Duration::ZERO), AutoRotate::Wait);
+        assert_eq!(
+            decide(high, false, LEAVE_ROTATE_GRACE - Duration::from_secs(1)),
+            AutoRotate::Wait
+        );
+        assert_eq!(decide(high, false, LEAVE_ROTATE_GRACE), AutoRotate::Now);
+        assert_eq!(decide(low, true, Duration::ZERO), AutoRotate::Wait);
+        assert_eq!(decide(high, true, LEAVE_ROTATE_GRACE * 2), AutoRotate::Wait);
+
+        // The designated rotator itself leaves: the other Owner is now
+        // the lowest, and rotates at once.
+        let leaver = if low == me_of(&identity) {
+            &identity
+        } else {
+            &owner2
+        };
+        auth_state.leave(leaver, group).unwrap();
+        assert_eq!(auth_state.required_epoch(), 3);
+        assert_eq!(
+            auto_rotation(&auth_state, group, high, 1, false, Duration::ZERO),
+            AutoRotate::Now
+        );
+    }
+
+    /// A revocation rotates synchronously, so the revoking Owner has no
+    /// gap left to fill; and a gap from another Owner's revocation is
+    /// that Owner's to fill (its key comes with the Remove), so nobody
+    /// auto-rotates for it.
+    #[tokio::test]
+    async fn no_auto_rotation_for_a_revocation() {
+        let (td, config, identity, mut auth_state, key) = bootstrap("leave-revoke");
+        let group = group_id_for(&config.id);
+        let (owner2, writer, reader) = (
+            SigningKey::generate(),
+            SigningKey::generate(),
+            SigningKey::generate(),
+        );
+        add(&mut auth_state, &identity, group, &owner2, AuthRole::Owner);
+        add(&mut auth_state, &identity, group, &writer, AuthRole::Writer);
+        add(&mut auth_state, &identity, group, &reader, AuthRole::Reader);
+        let me = me_of(&identity);
+
+        let epoch = handle_revoke(
+            &config,
+            td.path(),
+            &identity,
+            &key,
+            &mut auth_state,
+            &mut Vec::new(),
+            me_of(&writer),
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(epoch, 2);
+        assert_eq!(
+            auto_rotation(&auth_state, group, me, 2, false, LEAVE_ROTATE_GRACE * 2),
+            AutoRotate::Nothing
+        );
+
+        // The other Owner revokes the reader; its epoch-3 key hasn't
+        // arrived here yet.
+        auth_state
+            .remove_member(&owner2, group, me_of(&reader))
+            .unwrap();
+        assert_eq!(auth_state.required_epoch(), 3);
+        for m in [me, me_of(&owner2)] {
+            assert_eq!(
+                auto_rotation(&auth_state, group, m, 2, false, LEAVE_ROTATE_GRACE * 2),
+                AutoRotate::Nothing
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn revoking_yourself_points_to_share_leave() {
+        let (td, config, identity, mut auth_state, key) = bootstrap("revoke-self");
+        let group = group_id_for(&config.id);
+        let owner2 = SigningKey::generate();
+        add(&mut auth_state, &identity, group, &owner2, AuthRole::Owner);
+        let err = handle_revoke(
+            &config,
+            td.path(),
+            &identity,
+            &key,
+            &mut auth_state,
+            &mut Vec::new(),
+            me_of(&identity),
+            0,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("share-leave"), "{err}");
+        assert!(auth_state.is_member(group, me_of(&identity)));
+    }
+
+    /// Leaving keeps only a tombstone: the share's directory and shadow go,
+    /// its files stay, and the only Owner is refused before anything is
+    /// written.
+    #[test]
+    fn leaving_replaces_the_share_with_a_tombstone() {
+        let (td, config, identity, mut auth_state, _key) = bootstrap("leave-tomb");
+        let group = group_id_for(&config.id);
+        let share_dir = crate::data_dir::shares_dir(td.path()).join(&config.id);
+        std::fs::create_dir_all(config.root_path.join(PEERDUP_DIR_NAME)).unwrap();
+        std::fs::write(config.root_path.join("notes.txt"), b"mine").unwrap();
+
+        let err = leave_share(td.path(), &config, &identity, &mut auth_state).unwrap_err();
+        assert!(format!("{err:#}").contains("only Owner"), "{err:#}");
+        assert!(share_dir.exists());
+        assert!(!tombstone::exists(td.path(), &config.id));
+
+        let bob = SigningKey::generate();
+        add(&mut auth_state, &identity, group, &bob, AuthRole::Writer);
+        // Bob's own copy of the log, on Bob's machine.
+        let mut bobs = AuthState::empty_for(group);
+        for op in auth_state.ops() {
+            bobs.apply_remote(op.clone()).unwrap();
+        }
+        let tomb = leave_share(td.path(), &config, &bob, &mut bobs).unwrap();
+        assert_eq!(tomb.member_ids(), vec![me_of(&identity)]);
+        assert!(!share_dir.exists(), "config, keys and caches are gone");
+        assert!(!config.root_path.join(PEERDUP_DIR_NAME).exists());
+        assert_eq!(
+            std::fs::read(config.root_path.join("notes.txt")).unwrap(),
+            b"mine"
+        );
+        let (back, ops) = tombstone::load(td.path(), &config.id).unwrap();
+        assert_eq!(back.share.topic, config.topic);
+        assert!(ops.has_left(group, me_of(&bob)));
+        assert!(share::load_all(td.path()).unwrap().is_empty());
+        // The leave arrives at the Owner, which then names the share when
+        // it refuses or closes Bob's connections.
+        let mut owners = auth_state;
+        for op in ops.ops() {
+            let _ = owners.apply_remote(op.clone()).unwrap();
+        }
+        assert_eq!(owners.departed(group), vec![me_of(&bob)]);
+        assert_eq!(owners.designated_owner(group), Some(me_of(&identity)));
+    }
+
+    /// An auth.log that no longer replays (here the only Owner's
+    /// self-removal, which an older version accepted) stops only its own
+    /// share, with one error that names it and says what to do; another
+    /// share in the same data dir loads as usual.
+    #[test]
+    fn a_log_that_no_longer_replays_breaks_only_its_share() {
+        use p2panda_auth::group::{GroupAction, GroupMember};
+        use p2panda_auth::traits::Operation;
+        let (td, config, identity, auth_state, _key) = bootstrap("broken-log");
+        let fine =
+            ShareConfig::create("fine".into(), td.path().join("fine"), ShareRole::Sync).unwrap();
+        fine.save(td.path()).unwrap();
+        let g2 = group_id_for(&fine.id);
+        let mut s2 = AuthState::empty_for(g2);
+        s2.create_group(&identity, g2).unwrap();
+        auth::save(td.path(), &fine.id, &s2).unwrap();
+
+        let group = group_id_for(&config.id);
+        let heads = auth_state.ops().iter().map(|o| o.id()).collect();
+        let leave = auth::sign_op(
+            &identity,
+            heads,
+            GroupAction::Remove {
+                member: GroupMember::Individual(me_of(&identity)),
+            },
+            group,
+        );
+        let mut ops = auth_state.ops().to_vec();
+        ops.push(leave);
+        auth::save_ops_to(&auth::auth_log_path(td.path(), &config.id), &ops).unwrap();
+
+        let Err(err) = load_share_auth(td.path(), &config) else {
+            panic!("a log that doesn't replay loaded");
+        };
+        let err = format!("{err:#}");
+        assert!(err.contains(&config.id), "{err}");
+        assert!(err.contains("only Owner"), "{err}");
+        assert!(err.contains("share-remove"), "{err}");
+        assert!(share_problem(td.path(), &config).is_some());
+        assert!(share_problem(td.path(), &fine).is_none());
+        load_share_auth(td.path(), &fine).unwrap();
     }
 
     fn shared_state(epoch: u64) -> ShareState {
@@ -2855,5 +4538,512 @@ mod tests {
             later,
         );
         assert_eq!(first.clock.0.get(&me), Some(&1));
+    }
+
+    fn seen_with(members: &[MemberId], added: i64) -> LastSeen {
+        let mut seen = LastSeen::default();
+        seen.sync_members(members, added);
+        seen
+    }
+
+    /// Two idle Readers go in one batch: one Remove each, then the two
+    /// epochs those removals need, both minted after both Removes, so no
+    /// key reaches either removed Reader. Nothing is left for the
+    /// leave-only auto-rotation to do.
+    #[tokio::test]
+    async fn a_batch_removal_rotates_once_for_the_members_that_remain() {
+        let (td, config, identity, mut auth_state, key) = bootstrap("idle-batch");
+        let group = group_id_for(&config.id);
+        let (writer, r1, r2) = (
+            SigningKey::generate(),
+            SigningKey::generate(),
+            SigningKey::generate(),
+        );
+        add(&mut auth_state, &identity, group, &writer, AuthRole::Writer);
+        add(&mut auth_state, &identity, group, &r1, AuthRole::Reader);
+        add(&mut auth_state, &identity, group, &r2, AuthRole::Reader);
+        let ops_before = auth_state.ops().len();
+
+        let mut pending = Vec::new();
+        let epoch = remove_members_live(
+            &config,
+            td.path(),
+            &identity,
+            &key,
+            &mut auth_state,
+            &mut pending,
+            &[me_of(&r2), me_of(&r1), me_of(&r1)],
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(auth_state.ops().len(), ops_before + 2, "one Remove each");
+        assert_eq!(auth_state.required_epoch(), 3);
+        assert_eq!(epoch, 3);
+        assert_eq!(key.read().await.current_epoch(), 3);
+        assert_eq!(pending.len(), 2, "one chunk per epoch, nothing else");
+        for chunk in &pending {
+            match rotation::verify_and_decrypt(chunk, &auth_state, group, &writer) {
+                VerifyOutcome::OkForUs(k) => {
+                    assert_eq!(&k, key.read().await.key_for_epoch(chunk.epoch).unwrap())
+                }
+                other => panic!("expected OkForUs, got {other:?}"),
+            }
+            for removed in [&r1, &r2] {
+                assert!(matches!(
+                    rotation::verify_and_decrypt(chunk, &auth_state, group, removed),
+                    VerifyOutcome::NotForUs
+                ));
+            }
+        }
+        assert_eq!(
+            rotation::load_pending(td.path(), &config.id).unwrap().len(),
+            2
+        );
+        assert_eq!(
+            auto_rotation(
+                &auth_state,
+                group,
+                me_of(&identity),
+                3,
+                false,
+                LEAVE_ROTATE_GRACE * 2
+            ),
+            AutoRotate::Nothing
+        );
+        // Owners and this node are never part of a batch.
+        let me = me_of(&identity);
+        assert!(remove_members(
+            td.path(),
+            &config.id,
+            &identity,
+            &mut auth_state,
+            &[me],
+            3,
+            0
+        )
+        .is_err());
+        assert!(remove_members(
+            td.path(),
+            &config.id,
+            &identity,
+            &mut auth_state,
+            &[me_of(&r1)],
+            3,
+            0
+        )
+        .is_err());
+        assert!(remove_members(
+            td.path(),
+            &config.id,
+            &writer,
+            &mut auth_state,
+            &[me_of(&writer)],
+            3,
+            0
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_non_designated_owner_waits_for_the_grace() {
+        let (_td, config, identity, mut auth_state, _key) = bootstrap("idle-grace");
+        let group = group_id_for(&config.id);
+        let (owner2, reader) = (SigningKey::generate(), SigningKey::generate());
+        add(&mut auth_state, &identity, group, &owner2, AuthRole::Owner);
+        add(&mut auth_state, &identity, group, &reader, AuthRole::Reader);
+        let (low, high) = {
+            let (a, b) = (me_of(&identity), me_of(&owner2));
+            (a.min(b), a.max(b))
+        };
+        let t = settings::PRODUCTION;
+        let timeout = 30 * settings::DAY;
+        let now = 1_800_000_000i64;
+        let all = member_ids(&auth_state, group);
+        let mut seen = seen_with(&all, now - 400 * 86_400);
+        seen.observe(me_of(&reader), now - timeout as i64 - 3600, now);
+        let due = |m, seen: &LastSeen| -> Vec<MemberId> {
+            idle_due(&auth_state, group, m, seen, timeout, now, 0, &t)
+                .into_iter()
+                .map(|d| d.member)
+                .collect()
+        };
+        assert_eq!(due(low, &seen), vec![me_of(&reader)]);
+        assert!(due(high, &seen).is_empty(), "within the grace");
+        seen = seen_with(&all, now - 400 * 86_400);
+        seen.observe(
+            me_of(&reader),
+            now - (timeout + t.owner_grace) as i64 - 1,
+            now,
+        );
+        assert_eq!(due(high, &seen), vec![me_of(&reader)]);
+        // A member never seen counts from when it was added.
+        let fresh = seen_with(&all, now - 3600);
+        assert!(due(low, &fresh).is_empty());
+    }
+
+    /// While a leave's key (or another Owner's revocation's) hasn't
+    /// arrived, the idle check holds and a batch is refused before any
+    /// Remove is signed; minting would fork that epoch.
+    #[tokio::test]
+    async fn no_batch_removal_while_a_rotation_is_in_flight() {
+        let (td, config, identity, mut auth_state, key) = bootstrap("idle-inflight");
+        let group = group_id_for(&config.id);
+        let (owner2, writer, r1, r2) = (
+            SigningKey::generate(),
+            SigningKey::generate(),
+            SigningKey::generate(),
+            SigningKey::generate(),
+        );
+        add(&mut auth_state, &identity, group, &owner2, AuthRole::Owner);
+        add(&mut auth_state, &identity, group, &writer, AuthRole::Writer);
+        add(&mut auth_state, &identity, group, &r1, AuthRole::Reader);
+        add(&mut auth_state, &identity, group, &r2, AuthRole::Reader);
+        let situation = |current, required| idle::Situation {
+            timeout: Some(30 * settings::DAY),
+            is_owner: true,
+            uptime: Duration::from_secs(3600),
+            away: None,
+            fresh_view: true,
+            current_epoch: current,
+            required_epoch: required,
+            rotation_buffered: false,
+            clock: Estimate::Within {
+                offset: 0,
+                peers: 2,
+            },
+        };
+
+        // r1 leaves: epoch 2 is needed and nobody has minted it yet.
+        auth_state.leave(&r1, group).unwrap();
+        assert_eq!(
+            idle::may_enforce(
+                &situation(1, auth_state.required_epoch()),
+                &settings::PRODUCTION
+            ),
+            Err(idle::Hold::KeyInFlight)
+        );
+        let ops = auth_state.ops().len();
+        let mut pending = Vec::new();
+        assert!(remove_members_live(
+            &config,
+            td.path(),
+            &identity,
+            &key,
+            &mut auth_state,
+            &mut pending,
+            &[me_of(&writer)],
+            0
+        )
+        .await
+        .is_err());
+        assert_eq!(auth_state.ops().len(), ops, "nothing signed");
+        assert!(pending.is_empty());
+        assert_eq!(key.read().await.current_epoch(), 1);
+
+        // The leave's rotation runs; now a batch may go, and it mints only
+        // its own epoch.
+        auto_rotate(
+            &config,
+            td.path(),
+            &identity,
+            &key,
+            &auth_state,
+            &mut pending,
+        )
+        .await
+        .unwrap();
+        assert_eq!(key.read().await.current_epoch(), 2);
+        let epoch = remove_members_live(
+            &config,
+            td.path(),
+            &identity,
+            &key,
+            &mut auth_state,
+            &mut pending,
+            &[me_of(&writer)],
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(epoch, 3);
+
+        // Another Owner revokes r2; its key hasn't arrived here.
+        auth_state
+            .remove_member(&owner2, group, me_of(&r2))
+            .unwrap();
+        assert_eq!(
+            idle::may_enforce(
+                &situation(3, auth_state.required_epoch()),
+                &settings::PRODUCTION
+            ),
+            Err(idle::Hold::KeyInFlight)
+        );
+        assert!(remove_members(
+            td.path(),
+            &config.id,
+            &identity,
+            &mut auth_state,
+            &[me_of(&owner2)],
+            3,
+            0
+        )
+        .is_err());
+        // And it isn't a leave, so nobody auto-rotates for it.
+        assert_eq!(
+            auto_rotation(
+                &auth_state,
+                group,
+                me_of(&identity),
+                3,
+                false,
+                LEAVE_ROTATE_GRACE * 2
+            ),
+            AutoRotate::Nothing
+        );
+    }
+
+    /// share-prune removes only members still idle in this node's view.
+    #[tokio::test]
+    async fn prune_refuses_a_member_that_is_not_idle() {
+        let (td, config, identity, mut auth_state, key) = bootstrap("idle-prune");
+        let group = group_id_for(&config.id);
+        let (active, gone) = (SigningKey::generate(), SigningKey::generate());
+        add(&mut auth_state, &identity, group, &active, AuthRole::Writer);
+        add(&mut auth_state, &identity, group, &gone, AuthRole::Reader);
+        let now = Utc::now().timestamp();
+        let mut seen = seen_with(&member_ids(&auth_state, group), now - 90 * 86_400);
+        seen.observe(me_of(&active), now - 60, now);
+        let mut pending = Vec::new();
+        let limit = 30 * settings::DAY;
+        let err = handle_prune(
+            &config,
+            td.path(),
+            &identity,
+            &key,
+            &mut auth_state,
+            &mut pending,
+            &seen,
+            limit,
+            &[me_of(&active), me_of(&gone)],
+            in_step(now),
+            0,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not idle"), "{err}");
+        assert!(auth_state.is_member(group, me_of(&gone)), "nothing removed");
+        let epoch = handle_prune(
+            &config,
+            td.path(),
+            &identity,
+            &key,
+            &mut auth_state,
+            &mut pending,
+            &seen,
+            limit,
+            &[me_of(&gone)],
+            in_step(now),
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(epoch, 2);
+        assert!(!auth_state.is_member(group, me_of(&gone)));
+        assert!(auth_state.is_member(group, me_of(&active)));
+    }
+
+    fn in_step(now: i64) -> PruneClock {
+        PruneClock {
+            estimate: Estimate::Within {
+                offset: 0,
+                peers: 2,
+            },
+            ignore: false,
+            now,
+        }
+    }
+
+    /// An Owner whose clock runs a year fast sees every member as idle by
+    /// its own clock. The members' presence messages say its clock is
+    /// wrong, so it removes nobody, by the idle timeout or share-prune
+    /// (unless told to ignore the clock); with the clock right, only the
+    /// member that really is idle goes.
+    #[tokio::test]
+    async fn a_fast_clock_owner_removes_nobody() {
+        let (td, config, identity, mut auth_state, key) = bootstrap("idle-fast-clock");
+        let group = group_id_for(&config.id);
+        let (writer, r1, r2) = (
+            SigningKey::generate(),
+            SigningKey::generate(),
+            SigningKey::generate(),
+        );
+        add(&mut auth_state, &identity, group, &writer, AuthRole::Writer);
+        add(&mut auth_state, &identity, group, &r1, AuthRole::Reader);
+        add(&mut auth_state, &identity, group, &r2, AuthRole::Reader);
+        let me = me_of(&identity);
+        let t = settings::PRODUCTION;
+        let timeout = 30 * settings::DAY;
+        let real = 1_800_000_000i64;
+        let fast = real + 365 * 86_400;
+        let all = member_ids(&auth_state, group);
+        let others: Vec<MemberId> = all.iter().copied().filter(|m| *m != me).collect();
+
+        // Everyone was added long ago; the writer and r1 are online now,
+        // r2 was last seen 90 days ago (real time).
+        let mut seen = seen_with(&all, real - 400 * 86_400);
+        seen.observe(me_of(&writer), real - 60, fast);
+        seen.observe(me_of(&r1), real - 60, fast);
+        seen.observe(me_of(&r2), real - 90 * 86_400, fast);
+
+        // Their presence messages, signed at the real time, arrive 1000 s
+        // into this run (monotonic).
+        let mono = Duration::from_secs(1000);
+        let mut samples = ClockSamples::default();
+        for k in [&writer, &r1] {
+            let p = Presence::sign(k, group, real, vec![]);
+            p.verify_sender(&auth_state, group).unwrap();
+            samples.record(p.sender, p.sent_at, mono);
+        }
+        // A stranger's presence never gets this far.
+        let stranger = Presence::sign(&SigningKey::generate(), group, fast, vec![]);
+        assert!(stranger.verify_sender(&auth_state, group).is_err());
+
+        // By its own clock all three members look idle.
+        assert_eq!(
+            idle_due(&auth_state, group, me, &seen, timeout, fast, 0, &t).len(),
+            3
+        );
+
+        let estimate = samples.estimate(&others, fast, mono);
+        assert_eq!(
+            estimate,
+            Estimate::Skewed {
+                offset: -365 * 86_400,
+                peers: 2
+            }
+        );
+        let situation = |clock| idle::Situation {
+            timeout: Some(timeout),
+            is_owner: true,
+            uptime: Duration::from_secs(3600),
+            away: None,
+            fresh_view: true,
+            current_epoch: 1,
+            required_epoch: 1,
+            rotation_buffered: false,
+            clock,
+        };
+        assert_eq!(
+            idle::may_enforce(&situation(estimate), &t),
+            Err(idle::Hold::ClockSkewed)
+        );
+        // With only the writer's sample, three others need two: unchecked.
+        let mut one = ClockSamples::default();
+        one.record(me_of(&writer), real, mono);
+        assert_eq!(
+            idle::may_enforce(&situation(one.estimate(&others, fast, mono)), &t),
+            Err(idle::Hold::ClockUnchecked)
+        );
+
+        // share-prune refuses too, before anything is signed.
+        let ops = auth_state.ops().len();
+        let mut pending = Vec::new();
+        let skewed = PruneClock {
+            estimate,
+            ignore: false,
+            now: fast,
+        };
+        let err = handle_prune(
+            &config,
+            td.path(),
+            &identity,
+            &key,
+            &mut auth_state,
+            &mut pending,
+            &seen,
+            timeout,
+            &[me_of(&r2)],
+            skewed,
+            0,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("ahead of") && err.contains("--ignore-clock"),
+            "{err}"
+        );
+        assert_eq!(auth_state.ops().len(), ops, "nothing signed");
+        assert!(pending.is_empty());
+        // So does a clock it can't check.
+        let err = handle_prune(
+            &config,
+            td.path(),
+            &identity,
+            &key,
+            &mut auth_state,
+            &mut pending,
+            &seen,
+            timeout,
+            &[me_of(&r2)],
+            PruneClock {
+                estimate: Estimate::TooFew { peers: 1, need: 2 },
+                ignore: false,
+                now: real,
+            },
+            0,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("can't be checked") && err.contains("--ignore-clock"),
+            "{err}"
+        );
+        assert_eq!(auth_state.ops().len(), ops, "nothing signed");
+
+        // With the clock right, only r2 is due, by both clocks.
+        let right = samples.estimate(&others, real, mono);
+        assert_eq!(right.offset(), Some(0));
+        let enforce = idle::may_enforce(&situation(right), &t).unwrap();
+        let due: Vec<MemberId> = idle_due(
+            &auth_state,
+            group,
+            me,
+            &seen,
+            enforce.timeout,
+            real,
+            enforce.offset,
+            &t,
+        )
+        .into_iter()
+        .map(|d| d.member)
+        .collect();
+        assert_eq!(due, vec![me_of(&r2)]);
+
+        // share-prune --yes --ignore-clock goes ahead on the local clock.
+        let epoch = handle_prune(
+            &config,
+            td.path(),
+            &identity,
+            &key,
+            &mut auth_state,
+            &mut pending,
+            &seen,
+            timeout,
+            &[me_of(&r2)],
+            PruneClock {
+                ignore: true,
+                ..skewed
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(epoch, 2);
+        assert!(!auth_state.is_member(group, me_of(&r2)));
+        assert!(auth_state.is_member(group, me_of(&r1)));
     }
 }

@@ -146,7 +146,7 @@ as a `WeakConnectionHandle` (iroh's hook docs: never keep a strong
 `Connection` from a hook; it keeps the connection alive and disables
 close-on-drop). When a node leaves the union, `Access::apply` blocks it
 and then closes every recorded connection to it with application code
-403, reason `membership revoked`, and logs `no longer a member of any
+403, reason `not a member of share <id>` (below), and logs `no longer a member of any
 share: blocked, live connections closed node=<hex> closed=<n>`. The
 hook records a connection *before* it asks the block list, under the
 same lock the close takes, so a connection that races a block is either
@@ -166,16 +166,30 @@ None of our protocols accepts 0-RTT (`on_accepting` is the default, a
 full handshake), which matters: an incoming 0-RTT connection could carry
 data before `after_handshake` runs. Keep it that way.
 
+**Saying why.** A cut or refused connection carries code 403 and the
+reason `not a member of share <id>[,<id>...]`, naming the shares this
+node removed the other from (`access::removed_reason`; a share stopped
+or dropped here closes with `share closed here` instead). A node dropped
+from share X but still a member of Y has its connections closed once
+too, with X's reason, and may reconnect at once; so does the first
+connection in a run from a node removed from some share (`told`, in
+memory). Each node knows which shares it was removed from
+(`AuthState::departed`, passed to `set_members`). This is how a leaver
+learns its leave arrived ("Members leave on their own"). The reason goes
+only to the removed node, about itself.
+
 The cut is per daemon, not per share. A node revoked from share X that
-is still a member of share Y on the same daemon keeps its connection,
+is still a member of share Y on the same daemon is closed once, then
+keeps (or re-opens) its connection,
 and because iroh-gossip has no per-topic authorisation, it can stay in
-X's gossip topic over it: it keeps hearing X's announces (manifest
-hashes, version hashes, clocks), auth ops and rotation chunks (sealed to
-the remaining members) until it disconnects. What stops it is the key
-rotation (it can't decrypt new versions), the Writer check (its
-announces are refused) and the blob gate below (it can't fetch X's
-blobs). Rotating X's gossip topic on revocation (deriving it from the
-new epoch's key) would close this; not done yet.
+X's old gossip topics over it. What keeps X's content from it is "Epoch
+topics" (below): the revocation rotates the key, and X's announces,
+presence, settings and auth log move to a topic derived from the new
+key, which it can't name. It still hears X's lobby (rotation chunks
+sealed to the remaining members, the rotator's Owner ops). Behind that
+are the key rotation (it can't decrypt new versions), the Writer check
+(its announces are refused) and the blob gate below (it can't fetch X's
+blobs).
 
 **Blobs.** A connection allowed for any share may carry requests for
 any blob, so each request is checked on its own. `BlobsProtocol::new(&store,
@@ -217,6 +231,114 @@ request type fails closed.
 revokes over D-Bus while running); `tests/e2e-revoke.sh` checks a member
 that learns of a revocation over gossip cuts the revoked node off too.
 
+## Epoch topics
+
+`src/topics.rs`. iroh-gossip has no per-topic authorisation, and the cut
+is per daemon ("Members-only connections"), so a node revoked from share
+X but still in share Y on the same daemon could stay in X's topic. Now
+every share has two kinds of topic:
+
+- **The lobby**: the topic from before ("Share identity and topics"),
+  from the ticket's topic secret or a legacy topic string. Anyone who
+  ever held a ticket can derive it, the revoked included, so it carries
+  only:
+  - key-rotation chunks (`KeyRotation`), each envelope sealed to one
+    recipient; a node sends its pending rotations here every tick;
+  - from a node with pending rotations, the ops that make it an Owner and
+    their causal past (`AuthState::owner_grant_past`: every applied
+    `Create`/`Add`/`Promote` giving it manage access), which is all
+    `rotation::verify_and_decrypt` needs from a member that missed them.
+    For a share whose rotator is its creator that is the `Create` op
+    alone;
+  - a tombstone's own `Remove` (the last op of its causal past).
+
+  Anything else heard on the lobby is dropped, with one warning per share
+  run (`topics::lobby_accepts`). Rotations and ops verify on their own
+  wherever they come from.
+- **The content topic of epoch e**: `blake3::derive_key("rust-peerdup
+  2026-12-03 gossip content topic v1", root || key_e)`, with `root` the
+  topic secret or the legacy topic string and the 32-byte key last
+  (`topics::content_topic`; the context string is part of the format,
+  and a unit test pins a known answer). Only holders of epoch e's key can
+  name it. Version announces, presence, settings and the full auth log go
+  here (`topics::lane_of`).
+
+**Moving.** At the top of each pass the share loop compares the
+keyring's epoch with its content topic's; on a new epoch (minted by a
+revocation, rotation, prune, idle removal or leave rotation here, or
+installed from the lobby) it registers the current members' interest in
+the new topic in the address book (the revoked aren't members, so they
+are never registered; gossip joins only registered peers), joins it,
+publishes the full auth log there at once, and from then on publishes
+content only there. The previous topic is read, never written, for a
+**drain window**: until 20 s (two announce ticks) after the first message
+from another node on the new topic, and 60 s after the move at most
+(`topics::Drain`). Then the handle and its reader are dropped and
+p2panda-net leaves the topic. Nothing is lost by leaving early:
+announces, the auth log and presence are re-sent periodically, and a
+member still on the old topic gets the rotation on the lobby and follows.
+Each topic has a reader task feeding the share loop (`daemon::read_topic`),
+since p2panda-net closes a topic nobody reads ("A topic nobody reads gets
+closed").
+
+**Lagging members.** Every member always reads the lobby. A member back
+after missing rotations is alone on its old content topic; on the lobby
+it gets the rotator's Owner ops and chunks (sent in that order, every
+tick), installs the keys in order (the out-of-order buffer as before),
+and moves. If it can't verify a rotator yet, the chunk is dropped
+(`NotAManager`) and retried on the next re-send. As before, only the
+rotator re-sends a rotation: with it offline, a lagging member waits.
+
+**Joiners.** Tickets carry the whole keyring (every epoch's key, "Ticket
+carries the full auth-log snapshot" and `Ticket::keys`), so a joiner
+derives the current content topic at once.
+
+**Leavers.** A tombstone keeps the content topic of the epoch current at
+the leave (`Tombstone::content_topic`; the keys are deleted with the
+share) and sends every op there, where the members were, and only its
+own `Remove` on the lobby, for members already on a later epoch (they
+hold its causal past from before). Delivery is still confirmed through
+the members-only gate. A tombstone from before this change has no
+content topic and sends everything on the lobby, as it did.
+
+**Forks.** Two keys for one epoch (`InstallOutcome::Conflict`) are two
+content topics: members split by which key they installed until an Owner
+runs `share-rotate-key`. Nothing new is published meanwhile anyway (the
+floor rises, "Old keys after revocation"), and the idle timeout holds
+while the keyring is behind the required epoch.
+
+**What the lobby still reveals** to anyone who held a ticket:
+- that rotations happen, their epochs, the rotator's id and every
+  envelope's `recipient_pubkey`, i.e. the membership at each rotation,
+  members added later included (the envelope format predates this; hiding
+  recipients needs trial decryption and a wire change);
+- the rotator's Owner-grant ops: if that Owner was added after a node's
+  revocation, the Adds and Removes up to its promotion;
+- a leaver's own `Remove`; timing and volume.
+A legacy share's lobby can also be named by anyone who guesses its name.
+
+**Residual.** A member that hasn't heard of the revocation still talks to
+the revoked node on the old content topic (presence, announces, its auth
+log) until the rotation reaches it; the same limit as "Old keys after
+revocation". After it moves, nothing more reaches the revoked node.
+
+**Mixed versions.** Wire v6 (`wire.rs`): no message changed, but a v5
+node would only hear the lobby and silently stop seeing new versions.
+With the bump both sides log "another gossip wire format" once per share
+run (`wire::foreign_version`). A clean break: every member must update.
+
+**Tests.** `topics.rs` has the known answer, separation from the lobby
+and share id, the drain state machine, the lobby filter, and a simulated
+gossip bus running the loop's topic rules with the real rotation and auth
+code (a rotation moves content; a lagging member catches up through the
+lobby when the rotator is an Owner it hadn't heard of; a revoked node on
+the old topic hears only the lobby). `tests/e2e-topics.sh` runs three
+daemons with the `topic-test-hooks` feature (test builds only, never the
+RPM), which logs every received message with its topic: after A revokes B
+from X (B still in Y), B's log shows no X announce, presence or settings,
+only lobby traffic, while A edits X; a lagging C catches up through the
+lobby and syncs, after which B hears nothing from C either.
+
 ## Share identity and topics (v4 tickets)
 
 Before, a share's id was `hex(blake3(topic))[..16]` and its gossip topic
@@ -242,6 +364,8 @@ Now (`src/share.rs`):
   (`TopicSecret`'s `Debug` prints `TopicSecret(..)`). The gossip topic
   id is as good as the secret for joining gossip; it is sent only to
   peers on the topic and never logged by us.
+- Since "Epoch topics" this topic is the share's lobby; content travels
+  on topics derived from the epoch keys.
 - Ticket v4 carries `name` and `topic: ShareTopic` (the secret, or a
   legacy topic string, below); `Ticket::decode` checks that `share_id`
   derives from it, which also keeps it a safe directory name. v3 tickets
@@ -308,7 +432,9 @@ Now (`src/wire.rs`):
   (`wire::MAX_GOSSIP_MESSAGE`). **Every peer on a topic must use the same
   limit**: a peer with a smaller one can't receive the larger messages.
   There is no release yet, so no mixed versions to support.
-- Every message is `bincode((v = 4, nonce, ShareMsg))`, standard config,
+- Every message is `bincode((v = 4, nonce, ShareMsg))` (v5 since the
+  idle timeout, v6 since epoch topics, same envelope; see "Idle members"
+  and "Epoch topics"), standard config,
   decoded with `with_limit::<{ 64 * 1024 }>()`. `ShareMsg` is externally
   tagged (bincode can't decode serde's internally tagged enums). The
   first byte is the version: a v4 peer drops anything else, including the
@@ -625,8 +751,9 @@ version. `src/epochs.rs` holds the rule; the pieces:
   `Remove` op in the log that p2panda-auth's strong-remove resolver did
   not filter (`inner.ignore`), or that is part of a mutual-remove cycle
   (`inner.mutual_removes`, filtered but in effect). Every revocation
-  rotates once (daemon and direct mode), so after `n` removals keys up to
-  epoch `n` are each held by some removed member. A filtered `Remove`
+  rotates once (daemon and direct mode), and every leave gets a rotation
+  from an Owner's daemon ("Members leave on their own"), so after `n`
+  removals keys up to epoch `n` are each held by some removed member. A filtered `Remove`
   never took effect and is not counted: a removed Owner can still sign
   `Remove` ops whose dependencies predate its removal (they validate at
   those dependencies, then get filtered), and counting them would let it
@@ -715,9 +842,13 @@ has, and the fork raises the floor) and publishes nothing until an Owner
 runs `share-rotate-key`.
 
 `tests/e2e-revoke.sh` covers the lagging Writer: D is stopped before the
-revocation, edits offline, restarts without knowing; A refuses its
-epoch-1 version, D gets the rotated key, re-encrypts ("republished under
-epoch 2"), and A and C accept it. B is stopped while D lags, because D
+revocation, edits offline, restarts without knowing; its epoch-1
+version goes out on epoch 1's content topic, which A has left ("Epoch
+topics"), so A never applies it; D gets the rotated key on the lobby,
+re-encrypts ("republished under epoch 2"), and A and C accept it. (Before
+epoch topics A heard that version and refused it; the refusal is still
+there for a version that does arrive, e.g. during a drain window, and has
+unit tests.) B is stopped while D lags, because D
 would serve it (the residual risk), and never gets the edit.
 
 ## Phase 7: D-Bus IPC
@@ -1133,6 +1264,17 @@ the given port. If two instances on one machine are configured for the same
 port, the second one fails to bind. The CLI exposes `--bt-port` to make this
 explicit.
 
+### A topic nobody reads gets closed
+Holding a `GossipHandle` without ever reading a `GossipSubscription` from
+it is not enough: a tombstone task that only published (it never needs
+what others send) had its topic closed under it after a restart, and
+every later `publish` failed with `channel closed`; the leave never got
+out. `tombstone_loop` therefore subscribes, reads and drops every
+message, and joins the topic again (`gossip.stream`) when a publish
+fails. Any future publish-only task needs the same; the share loop and
+the tombstone run one reader task per topic (`daemon::read_topic`),
+including the old content topic while it drains ("Epoch topics").
+
 ### Gossip subscription must be live before publishes are seen
 `GossipSubscription` is a `tokio::sync::broadcast` receiver under the hood.
 Publishes that happen before the leecher subscribes are not buffered.
@@ -1270,10 +1412,397 @@ Since 0.7 (upstream #1234) the CRDT applies a `Remove` whose author is
 the removed member, whatever their access level; 0.5.2 required a manager.
 peerdup counts every `Remove` in effect toward the required key epoch
 (`required_epoch = 1 + removals`), and only an Owner can mint the next key.
-Unguarded, a Reader could leave and raise the required epoch past every
-key, so no one could publish until an Owner rotated. `check_self_remove`
-refuses a self-removal unless the author was an Owner at the op's
-dependencies, which is what 0.5.2 accepted;
-`a_readers_self_removal_is_refused` shows the raw CRDT taking the op and
-`AuthState` refusing it. Letting members leave is planned as its own change,
-paired with an Owner-driven rotation.
+peerdup now uses this for `share-leave` (next section). `check_self_remove`
+accepts a self-removal from anyone who was a member at the op's
+dependencies, except the only Owner there, and refuses it from a
+non-member. The rule reads only the op and its causal past, so every node
+decides alike, in `apply_remote` and on replay.
+`the_only_owners_self_removal_is_refused_though_the_crdt_takes_it` shows
+the raw CRDT taking the op and `AuthState` refusing it.
+
+Upstream details this relies on (checked in the 0.8.2 source,
+`group/resolver.rs` and `group/authority_graphs.rs`):
+- `AuthorityGraphs::add_removal` returns early when `remover == removed`,
+  so a self-removal is never part of a mutual-remove cycle.
+- Strong remove filters, for every `Remove` of X, the ops *by X*
+  concurrent with it. Two leaves by one member on different heads filter
+  each other: neither counts, and the member stays. A member can't inflate
+  `removals()` by repeating its leave (`repeated_leaves_by_one_member_do_not_add_up`).
+- A leave concurrent with an Owner revoking the same member is filtered
+  (it is by the removed member); the revocation counts once.
+- A removed member's leave signed on heads after its removal is refused
+  (not a member at its deps); one signed on heads before it is filtered.
+
+Existing `auth.log` files that hold a self-removal of the only Owner (an
+Owner could `share-revoke` itself before) no longer replay; `share-revoke`
+of yourself now points to `share-leave`. Accepted (Theron, 2026-11-30),
+with the next section.
+
+### A share whose `auth.log` no longer replays
+Only that share stops. `daemon::load_share_auth` turns the replay error
+into one line naming the share, the reason and the fix; `serve` logs it
+once at start (`ERROR ... share <id> (<name>) can't start: its auth.log
+doesn't replay: ...; remove it with share-remove <id> and join again from
+a fresh ticket`) and starts every other share as usual. `share-list`
+(D-Bus and direct) shows the share with role `broken`. What a user can
+do: `share-remove <id>` (the files stay), then join again from a fresh
+ticket from an Owner. `a_log_that_no_longer_replays_breaks_only_its_share`
+and `tests/e2e-leave.sh` (a damaged log on B) cover it.
+
+## Members leave on their own
+
+`share-leave <id>` (`ShareLeave` over D-Bus, `ShareCommand::Leave`):
+
+1. **The op.** `daemon::record_leave` authors our own `Remove`
+   (`AuthState::leave`, which refuses the only Owner and non-members with
+   a clear error), saves `auth.log`, then writes `<share>/leaving`.
+   Direct mode (`--data-dir`) does the same under the daemon lock; the
+   marker makes the next daemon start finish the leave. A second
+   `share-leave` doesn't sign a second op (`has_left`): two leaves on
+   different heads would cancel each other upstream (above).
+2. **The tombstone.** `leave_share` then writes a tombstone
+   (`src/tombstone.rs`, `<data_dir>/leaving/<id>/`) and deletes the rest
+   of the share's state as `share-remove` does: `share.json`, keys,
+   `auth.log`, version state, blob cache, the `.peerdup` shadow; the blob
+   gate stops serving the share (`Access::drop_blobs`). The plaintext
+   files stay. The tombstone keeps only what the hand-over needs:
+   - the share's config, for its id, name, folder and topic (the secret
+     its gossip topic derives from), 0600;
+   - the members when we left (us excluded): the nodes whose
+     confirmation counts, and the ones this node's gate lets in;
+   - the inviter's address from the ticket, the one peer address on disk
+     today (the rest come from discovery and mDNS);
+   - `auth.log` with our `Remove` and its causal past
+     (`AuthState::causal_past`), so a member that missed some of those
+     ops can still apply it.
+   Direct mode (`--data-dir`) does all of this under the daemon lock; the
+   daemon picks the tombstone up at its next start. If a leave stops
+   between saving the `Remove` and writing the tombstone, the share task
+   finishes it at start (`has_left`); if it stops after, start-up drops
+   the leftover share directory. A second `share-leave` doesn't sign a
+   second op (`has_left`): two leaves on different heads would cancel
+   each other upstream (above).
+
+   While the tombstone exists, a task (`tombstone_loop`) joins the
+   share's topics and sends the tombstone's ops every announce tick (all
+   of them on the content topic of the epoch it left in, only its
+   `Remove` on the lobby; "Epoch topics"), and nothing else: it reads
+   and drops whatever arrives, so it applies no op, installs no key,
+   fetches and publishes nothing, and it refuses every command for the
+   share but Shutdown. No timer and no give-up: it survives restarts.
+   `share-list` shows the share as `leaving (waiting to reach a member)`;
+   `share-remove` drops the tombstone and warns that the others still
+   list this node.
+
+   **Delivery.** The leave counts as delivered when a node that was a
+   member when we left closes or refuses our connection with code 403 and
+   a reason naming this share (`access::removal_notices`, from the close
+   frame that `WeakConnectionHandle::closed` reports; iroh 1.5 / noq:
+   `Closed { reason: ConnectionError::ApplicationClosed(ApplicationClose
+   { error_code, reason }) }`). The connection is authenticated (the node
+   id is the member's identity key, checked in the TLS handshake), and a
+   member sends that reason only once its own log no longer lists us in
+   the share: when it applies our `Remove`, its gate cuts us (or, if we
+   share another share with it, closes us once), and later connections
+   from us are refused or closed once with the same reason. Then the task
+   deletes the tombstone, drops the share's gate entry and leaves the
+   topic. Why this signal: it exists today, it reaches the leaver even
+   though the member stops talking to it (a gossip acknowledgement would
+   race the member's own cut, and a member that applied the leave never
+   gossips to the leaver again), and it needs no wire change. Limits:
+   - A member could lie (or drop our op and still say so); so could it
+     for any op. One honest member is enough: it re-sends its whole log
+     every tick.
+   - The once-per-run close for a node still in another share is kept in
+     memory. If the leaver's daemon misses it (it was restarting at that
+     moment), the member doesn't repeat it until the member restarts; a
+     member in no other share with us refuses every reconnection with
+     the reason, so there it repeats at once.
+   - A member that never heard of our `Add` can't confirm anything: it
+     never listed us, so it sends no such reason.
+3. **The rotation.** Every leave raises `required_epoch`, so until a key
+   covers it nobody may publish (`epochs::may_encrypt`; logged once per
+   change at info, "local change waits for the share's next key"). An
+   Owner's share loop checks `daemon::auto_rotation` on every pass:
+   - nothing unless its keyring is behind `AuthState::required_epoch` and
+     it is a current Owner;
+   - nothing unless the uncovered removals are leaves:
+     `uncovered_removals_are_leaves(gap)` looks at the `gap` most
+     recently applied removals in effect. A revocation's key is minted
+     with its `Remove` by the revoking Owner (synchronously, in the
+     daemon and in direct mode) and re-sent every tick, so a gap left by
+     a revocation is never auto-filled, and a node never double-rotates
+     a revocation it just made (it has no gap);
+   - wait while a rotation for a later epoch is buffered (the missing
+     one is on its way);
+   - the **designated rotator**, the current Owner with the lowest
+     `MemberId`, mints at once; any other Owner only after the gap has
+     lasted `LEAVE_ROTATE_GRACE` (60 s, six ticks of the designated
+     rotator's re-sends).
+   `auto_rotate` mints epochs until the keyring meets the required epoch
+   (several leaves before a rotation need several), each sent to the
+   other current members as a revocation's is (`mint_and_queue`). The
+   loop then re-encrypts and publishes held changes as after any
+   rotation. The epoch floor is not a trigger: healing a fork stays a
+   manual `share-rotate-key`.
+
+**Stall window.** Between a leave reaching a node and the new key
+reaching it, that node publishes nothing new, and members that know of
+the leave refuse versions still under the old key. With the
+designated rotator online that is a gossip round trip plus up to one
+tick; with it offline, up to `LEAVE_ROTATE_GRACE` plus a tick, after
+which another Owner mints. With no Owner online, until one comes back.
+An Owner can't revoke or invite during the window (`check_mint`,
+`check_invite`): wait for the key.
+
+**Forks.** Two Owners can still mint the same epoch: the designated
+rotator was offline past the grace and comes back, or a leave and a
+revocation of the same member cross. The receiving nodes see two keys
+for one epoch (`InstallOutcome::Conflict`), raise the epoch floor, and
+fail closed exactly as for two concurrent revocations ("Old keys after
+revocation"): nothing new is published until an Owner runs
+`share-rotate-key`. Auto-rotation doesn't trigger on the floor, so a fork
+never feeds more automatic minting.
+
+**Attribution is a heuristic.** Keys don't name the removal they cover.
+In the concurrent case (another Owner revokes someone before it hears of
+a leave, and its key arrives here before the leave does) a node may count
+the gap as a revocation's and wait; the revoking Owner, which applied its
+own revocation first, sees a leave as the newest removal and mints after
+the grace. If that Owner is offline, the share waits for it or for a
+manual `share-rotate-key` (fails closed). A rotation that named the
+removals it covers would make this exact; it needs a wire change
+(`SignedRotation` v3). **Follow-up, deferred** (Theron, 2026-11-30).
+
+**Two Owners leaving at once.** Each sees the other as an Owner at its
+dependencies, so both ops are valid and the merged share has no Owner
+(`two_owners_leaving_at_once_leave_no_owner`). Resolving that
+deterministically would mean dropping an already-applied op (and
+everything that depends on it) when the other arrives, so it is left as
+a known gap, accepted (Theron, 2026-11-30): such a share keeps its
+content but can never rotate or publish again; re-create it. The guard does stop the common case, the
+last Owner leaving.
+
+**Leaving is not revocation.** The leaver keeps everything it had,
+including every key up to the epoch current at its leave, and the
+rotation only protects what is encrypted after it. A concurrent manual
+`share-rotate-key` that hadn't seen the leave can even hand the leaver
+the new epoch (no fork follows, since no second key is minted for it).
+Revoke a member you no longer trust (SECURITY.md).
+
+`tests/e2e-leave.sh` covers it end to end: a Reader leaves in direct mode
+while the others run (the Owner rotates, the gate's close confirms it, the
+tombstone goes); another leaves while every other member is offline (the
+tombstone waits, across a restart, until the Owner comes back, applies
+it, rotates and confirms it); a Writer's edits reach the Owner under each
+new epoch; the leavers keep their files and get nothing new; the only
+Owner's leave is refused; a share with a damaged `auth.log` is listed as
+broken while the daemon serves the other.
+
+## Idle members
+
+A share can carry an idle timeout (`share-add --idle-timeout`,
+`share-set <id> --idle-timeout <dur|off>`; off by default, at least 7
+days; `30d`, `12w`, `6m` = 180 days, `1y`). Members no one has seen for
+longer are removed by an Owner's daemon and the key rotates.
+`share-prune <id> --idle <dur> [--yes]` does the same by hand, with or
+without a timeout. Files: `src/lastseen.rs`, `src/settings.rs`,
+`src/idle.rs`; the share loop wires them up (`daemon::sync_loop`).
+
+**Last seen.** A node records, per share and per member, the last time it
+saw that member's signed activity:
+- a presence message (`ShareMsg::Presence`), sent by every member,
+  Readers included, every minute: signed by the sender over
+  `("peerdup-presence-v1", group id, sender, sent_at, view)`. It counts at
+  its signed `sent_at`, so replaying an old one gains nothing. A send
+  time more than `announce::MAX_CLOCK_SKEW_MINUTES` ahead is refused, as
+  for announces;
+- a valid signed announce, at the announced version's timestamp (not the
+  receipt time: anyone on the topic can replay an announce, and its
+  nonce is outside the signature);
+- an auth op the member authored, when first applied here (the log is
+  re-sent every tick, so later copies don't count);
+- an open connection the members-only gate let in
+  (`Access::connected`, checked every announce tick).
+
+**Why presence and not announces.** The plan had announces carry the
+views. Readers never announce, a node announces only when it has a
+version, and an announce's timestamp is its version's, so a Reader (or an
+idle Writer) would never prove it is online. A separate signed message
+covers every role, and announces stay as they were.
+
+**Views.** Each presence carries the sender's whole view (at most 1,024
+entries, newest first, about 42 KiB), each time rounded down to the hour
+(`Timing::view_granularity`). A receiver accepts it only if the signature
+verifies and the sender is a current member in its own auth state, keeps
+only entries about current members, and merges by taking the later time,
+clamped to its own clock. So:
+- one member can make another look *more* recently seen, up to now, and
+  colluding members can keep someone in indefinitely: accepted
+  (SECURITY.md). No member can make another look idle or force a
+  removal: nothing moves a time back;
+- a removed viewer's earlier contributions stay, but they were clamped to
+  the time they arrived, so they stop counting once the timeout passes;
+- times of anyone who stops being a member are dropped
+  (`LastSeen::sync_members`).
+
+`last_seen.json` (in the share dir, 0600, written atomically at most once
+a minute) holds the times, the time this node first knew each member
+(`added`), and a heartbeat (the last save): how long the node was away.
+
+**The settings record** (`settings::SignedSettings`): `(counter, author,
+idle_timeout_secs)`, signed by an Owner over `("peerdup-share-settings-v1",
+group id, ...)`. Last writer wins by `(counter, author)`; `share-set` uses
+the held counter + 1. A record is accepted only if it verifies and its
+author is a current Owner in the receiver's auth state at receipt (the
+same receive-vantage looseness as rotations). A held record whose author
+is no longer an Owner stays in force where it was accepted, but anyone
+who hasn't accepted it would refuse it, so any current Owner's record
+replaces it, and the designated Owner (and any inviting Owner) signs the
+same value again with the next counter. Every member re-sends the record
+it holds each tick (`ShareMsg::Settings`); it lives in `settings.bin`.
+
+**Tickets stay v4.** The record rides after the v4 body as an optional
+`Extras` trailer: bincode's `decode_from_slice` stops at the end of the
+body, and v4 builds ignored the bytes read count, so an older build still
+joins (without the setting), and a ticket without a record is byte-for-
+byte a v4 ticket. A joiner checks the record against the ticket's
+verified auth log (an Owner's, for this share) and refuses the join if it
+fails, before writing anything; `share-join` prints the timeout.
+
+**Enforcement** (`idle::may_enforce`, `daemon::idle_due`), checked hourly:
+- only Owners; the designated Owner (`AuthState::designated_owner`, the
+  lowest `MemberId`, as for leaves) acts at the timeout, any other Owner
+  only a day later (`Timing::owner_grace`), when the designated one would
+  long since have acted if it were online;
+- Owners are never removed this way, nor the node itself;
+- a member is idle when `now - max(last seen, added)` exceeds the limit;
+  a member never seen counts from when this node first knew it (the
+  first apply of its `Add`, or the upgrade to this version for members
+  added before it);
+- nothing for 5 minutes after the share loop starts (`Timing::warmup`:
+  several presence rounds from everyone online);
+- after an absence longer than the timeout (heartbeat), nothing until a
+  presence from another current member has arrived in this run, or the
+  node has itself been up a whole timeout. An Owner back from a long trip
+  doesn't purge everyone from its own stale times. If every member was
+  away together, the first fresh view is equally stale and members who
+  were away longest go: being offline that long counts as leaving;
+- nothing while the keyring is behind the required epoch or a rotation
+  for a later epoch is buffered (a leave's or another Owner's
+  revocation's key is on its way);
+- nothing while the other members' clocks say this node's clock is off
+  by more than 10 minutes, or too few members are online to tell, and a
+  member goes only if it is idle by both clocks ("Clock check", below).
+
+**Clock check** (`src/skew.rs`). Received times are clamped to the
+local clock, but that guards nothing if the local clock is itself wrong:
+an Owner whose clock runs a year fast sees every non-Owner as idle. So
+the Owner's daemon asks the members' clocks before it removes anyone:
+- *Samples.* Every verified presence (signature and sender checked, a
+  current member) is a sample: its signed `sent_at` and the monotonic
+  time it arrived. Per member only the sample with the latest `sent_at`
+  is held: an older one is a replay (anyone on the topic can replay a
+  presence) or a late delivery, and could only make this clock look
+  ahead; once the held one is stale a lower `sent_at` is taken again, so
+  a member whose fast clock was fixed isn't stuck. A presence too far in
+  the future to count as activity (`announce::MAX_CLOCK_SKEW_MINUTES`)
+  still gives a sample: that is how a slow local clock shows. Samples
+  are memory only, dropped for non-members, and count for 15 minutes
+  (monotonic). Announces don't count: their signed timestamp is the
+  version's time, re-sent unchanged every tick, not a send time.
+- *Estimate.* At a check each sample's member clock is carried forward on
+  the monotonic clock (`sent_at + age`) and the wall clock subtracted;
+  the estimate is the median over members. Of an even count it takes
+  the middle value further from zero, so with two members one can't
+  hide a skew the other shows. Carrying forward means a wall-clock jump
+  after the samples arrived shows at once, not a minute later. Network
+  delay makes each offset a few seconds low; the tolerance is minutes.
+  A suspend (the monotonic clock stops) makes samples look as if this
+  clock jumped ahead: removals wait for fresh presences. Fail-safe.
+- *Minimum.* At least 2 members with a fresh sample when the share has 3
+  or more other members, else 1 (`skew::min_peers`). The members about to
+  be removed are offline by definition, so asking for 2 out of 2 others
+  would mean a share of three never removes its idle member. With no
+  member online nothing is removed (`Hold::ClockUnchecked`): an Owner
+  alone with only idle members needs `share-prune --yes --ignore-clock`.
+- *Tolerance.* `skew::CLOCK_TOLERANCE_SECS`, 10 minutes: the bound
+  presence and announces already use for a future send time, so a slow
+  clock past it shows the same way it is refused. Far above network delay
+  and NTP error, far below the shortest timeout (7 days): it never blocks
+  a healthy node, and no skew it lets through matters.
+- *Two clocks.* With the clock within tolerance a member goes only if it
+  is idle at `now` and at `now + offset` (`idle::idle_by_both_clocks`).
+- *Logging.* `Hold::ClockSkewed` logs one warning per share with the
+  offset (again only after the reason changed); the check reruns every
+  `check_every`.
+- *share-prune.* The CLI asks the daemon (`ShareClock`). If the clock
+  is skewed, or can't be checked (too few members online, or direct mode
+  with `--data-dir`: no daemon, no samples), it refuses, saying which
+  (the offset, or why it can't check and what the local clock reads),
+  unless `--yes --ignore-clock`, which uses `SharePruneIgnoringClock`.
+  `--ignore-clock` always means "I've checked my clock". `SharePrune`
+  itself refuses in both cases, so an older CLI can't bypass it. In step:
+  both clocks, in the CLI and the daemon.
+- *Visibility.* `share-members` shows the offset when it is over the
+  tolerance, and "not checked" when the share has a timeout and too few
+  members are online; D-Bus `ShareClock` returns `(state, offset, peers,
+  need)`.
+
+What it does and doesn't cover: it stops an honest Owner with a wrong
+clock (fast or slow, set wrong or jumped) from removing members, and a
+single member with a wrong clock among three or more online doesn't
+sway it. It is not a defence against the members: a member signs any
+`sent_at` it likes, so with one other member online that member alone
+decides, and a colluding majority of members with skewed clocks (or
+lying) can make a fast Owner's clock look right. That is out of scope,
+as members can already keep each other in. It doesn't check the clocks
+of the members whose times were merged into the view; those are clamped
+as before. And it can only hold removals back: with too few members
+online an Owner's daemon removes nobody, which is the point.
+
+**One batch** (`daemon::remove_members`, shared with `share-prune` in the
+daemon and in direct mode): one signed `Remove` per member, then the key
+epochs the removals need, minted only after every `Remove` is applied, so
+every new key goes to the remaining members only. That is one rotation
+pass, but n epochs for n members: `required_epoch` is `1 + removals`
+("Old keys after revocation"), and a single epoch for several removals
+would leave the share below it for good. Changing that needs rotations
+that name the removals they cover (`SignedRotation` v3, deferred). The
+mint check (`epochs::check_mint` with `current + n - 1` against the
+required epoch after n removals) runs before anything is signed. The
+removals are revocations, not leaves, so `auto_rotation` never fills
+them, and the remover has no gap left anyway. Each removal is logged at
+info with the member and its last-seen time.
+
+**Double rotation.** Two Owners removing the same member in the same
+window both count (each `Remove` is in effect), mint the same epoch, and
+fork it; the share fails closed as for two concurrent revocations until
+`share-rotate-key`. The day of grace makes that need the designated Owner
+to be offline for a day and back at the exact moment another Owner acts.
+
+**Wire v5.** `Presence` and `Settings` are new `ShareMsg` variants, and
+the envelope version is 5. A v5 node drops v4 messages as v4 dropped v3,
+but now logs once per share run that a member runs another wire version
+(`wire::foreign_version`): peers on different versions can't sync at all.
+A v4 node drops v5 messages at debug level; that can't be changed after
+the fact. In a mixed share an old member that stays connected keeps
+being seen through its gate connection, so it isn't removed while it is
+online; one that only talks to old peers is not seen and is removed
+after the timeout.
+
+**Test timing.** `PEERDUP_TEST_IDLE_UNIT=seconds` is read only in a build
+with the `idle-test-hooks` feature (`settings::timing`; never the RPM,
+whose `%cargo_build` uses default features, and `fedora.yml` checks the
+installed binary refuses `45s`). It allows `s` durations and sets the
+minimum to 20 s, the warm-up to 15 s, the check to every 2 s, the
+presence and save intervals to 10 s and 5 s, the grace to 30 s and the
+view granularity to 1 s. `tests/e2e-idle.sh` runs on it: an Owner, a
+Writer and a Reader; the joiners see the timeout; the Writer's
+`share-set` is refused and the Owner's reaches it; the Reader goes
+offline and is removed with one rotation; the Writer stays and syncs
+under the new key. Then the Owner restarts with
+`PEERDUP_TEST_CLOCK_OFFSET=10800` (same feature; `skew::wall_now` reads
+it, so the idle timeout's clock is three hours fast, announces are not):
+the Writer looks idle by the Owner's clock, the Writer's presence says
+the clock is ahead, and the Owner warns once and removes nobody.

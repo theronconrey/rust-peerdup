@@ -50,6 +50,11 @@ fn keys_path(data_dir: &Path, share_id: &str) -> PathBuf {
         .join("keys.bin")
 }
 
+/// Whether the share has a `keys.bin`.
+pub fn has_keyring(data_dir: &Path, share_id: &str) -> bool {
+    keys_path(data_dir, share_id).exists()
+}
+
 /// Load `keys.bin`, or generate epoch-1 if absent. Persists 0600 on Unix.
 pub fn load_or_create_keyring(data_dir: &Path, share_id: &str) -> Result<KeyRing> {
     let path = keys_path(data_dir, share_id);

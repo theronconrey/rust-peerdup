@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-//! Gossip wire format v4.
+//! Gossip wire format v6.
 //!
-//! Every message on a share's gossip topic is
-//! `bincode((v = 4, nonce, ShareMsg))` with `bincode::config::standard()`
+//! Every message on a share's gossip topics is
+//! `bincode((v = 6, nonce, ShareMsg))` with `bincode::config::standard()`
 //! and a decode limit of `MAX_GOSSIP_MESSAGE`. Before v4 the envelope was
 //! JSON, which wrote each bincode-encoded auth op as an array of numbers
 //! (about 700 bytes an op), and p2panda-net 0.8.1 refuses to publish
@@ -19,18 +19,27 @@
 //! - key rotations are split into separately signed chunks
 //!   (`rotation::build_signed_rotation`).
 //!
-//! The first byte is the version, so a v4 peer drops anything else
-//! (including the old JSON, which starts with `{`), and an older peer fails
-//! to parse v4 as JSON and drops it.
+//! The first byte is the version, so a v6 peer drops anything else
+//! (including the old JSON, which starts with `{`), and an older peer drops
+//! v6. v5 added `Presence` and `Settings` (the idle timeout); since v5 a
+//! daemon reports a message in another version once per share run
+//! (`foreign_version`), instead of dropping it silently as v4 did, since
+//! peers on different versions can't sync at all (INTEGRATION_NOTES.md,
+//! "Idle members"). v6 changed no message: it moved everything but key
+//! rotations to per-epoch content topics (`topics.rs`), so a v5 node would
+//! hear only the lobby; the version bump makes that a clear error on both
+//! sides instead of a silent stall (INTEGRATION_NOTES.md, "Epoch topics").
 
 use crate::announce::Announce;
 use crate::auth::{AuthState, SignedOp};
+use crate::lastseen::Presence;
 use crate::rotation::SignedRotation;
+use crate::settings::SignedSettings;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Version byte at the start of every message.
-pub const WIRE_VERSION: u8 = 4;
+pub const WIRE_VERSION: u8 = 6;
 
 /// The gossip layer's maximum message size, set on `GossipConfig`. All
 /// peers must agree on it: a peer with a smaller limit can't receive
@@ -51,6 +60,10 @@ pub enum ShareMsg {
     AuthOps { ops: Vec<Vec<u8>> },
     /// One signed chunk of a key rotation's envelopes.
     KeyRotation(SignedRotation),
+    /// A member is online, with its last-seen view (v5, `lastseen.rs`).
+    Presence(Presence),
+    /// The share's settings record, signed by an Owner (v5, `settings.rs`).
+    Settings(SignedSettings),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -83,13 +96,25 @@ pub fn encode(msg: ShareMsg) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// `None` for anything that isn't a well-formed v4 message.
+/// `None` for anything that isn't a well-formed v6 message.
 pub fn decode(bytes: &[u8]) -> Option<ShareMsg> {
     if bytes.len() > MAX_GOSSIP_MESSAGE || bytes.first() != Some(&WIRE_VERSION) {
         return None;
     }
     let (env, _): (Envelope, _) = bincode::serde::decode_from_slice(bytes, config()).ok()?;
     (env.v == WIRE_VERSION).then_some(env.msg)
+}
+
+/// The version a message that isn't v6 is in, so a peer on another
+/// version can be reported: its first byte, or 3 for the JSON envelope
+/// from before v4. `None` for a v6 message (well-formed or not) and for an
+/// empty one.
+pub fn foreign_version(bytes: &[u8]) -> Option<u8> {
+    match bytes.first() {
+        None | Some(&WIRE_VERSION) => None,
+        Some(b'{') => Some(3),
+        Some(&v) => Some(v),
+    }
 }
 
 /// Split `items` into runs whose summed `size` (plus a small per-item
@@ -119,11 +144,12 @@ fn chunk_by_size<T>(items: Vec<T>, budget: usize, size: impl Fn(&T) -> usize) ->
 /// Every auth op we hold, as encoded gossip messages of at most
 /// `CHUNK_BUDGET` of ops each.
 pub fn auth_ops_messages(state: &AuthState) -> Result<Vec<Vec<u8>>> {
-    let ops: Vec<Vec<u8>> = state
-        .ops()
-        .iter()
-        .map(SignedOp::encode)
-        .collect::<Result<_>>()?;
+    ops_messages(state.ops())
+}
+
+/// `ops` as encoded gossip messages of at most `CHUNK_BUDGET` of ops each.
+pub fn ops_messages(ops: &[SignedOp]) -> Result<Vec<Vec<u8>>> {
+    let ops: Vec<Vec<u8>> = ops.iter().map(SignedOp::encode).collect::<Result<_>>()?;
     chunk_by_size(ops, CHUNK_BUDGET, Vec::len)
         .into_iter()
         .map(|ops| encode(ShareMsg::AuthOps { ops }))
@@ -237,8 +263,13 @@ mod tests {
         );
         let mut bytes = encode(ShareMsg::Announce(ann)).unwrap();
         assert!(matches!(decode(&bytes), Some(ShareMsg::Announce(_))));
-        bytes[0] = 3;
-        assert!(decode(&bytes).is_none());
+        assert_eq!(foreign_version(&bytes), None);
+        for old in [3u8, 4, 5] {
+            bytes[0] = old;
+            assert!(decode(&bytes).is_none());
+            assert_eq!(foreign_version(&bytes), Some(old));
+        }
+        assert_eq!(foreign_version(br#"{"kind":"share_announce_v3"}"#), Some(3));
         // The pre-v4 JSON envelope.
         assert!(decode(br#"{"kind":"share_auth_ops","ops":[]}"#).is_none());
         assert!(decode(&[]).is_none());
@@ -247,6 +278,29 @@ mod tests {
         let a = encode(ShareMsg::AuthOps { ops: vec![] }).unwrap();
         let b = encode(ShareMsg::AuthOps { ops: vec![] }).unwrap();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_full_presence_view_and_settings_fit_and_decode() {
+        use crate::lastseen::{Ts, MAX_VIEW};
+        let sender = SigningKey::generate();
+        let group = group_id_for("wire-presence");
+        let view: Vec<(MemberId, Ts)> = (0..MAX_VIEW)
+            .map(|_| (me(&SigningKey::generate()), 1_800_000_000 + 3600))
+            .collect();
+        let p = Presence::sign(&sender, group, 1_800_000_000, view);
+        let bytes = encode(ShareMsg::Presence(p.clone())).unwrap();
+        assert!(bytes.len() <= CHUNK_BUDGET, "{} bytes", bytes.len());
+        match decode(&bytes) {
+            Some(ShareMsg::Presence(back)) => assert_eq!(back, p),
+            other => panic!("expected a presence, got {other:?}"),
+        }
+        let s = SignedSettings::sign(&sender, group, 4, Some(30 * crate::settings::DAY));
+        let bytes = encode(ShareMsg::Settings(s.clone())).unwrap();
+        match decode(&bytes) {
+            Some(ShareMsg::Settings(back)) => assert_eq!(back, s),
+            other => panic!("expected settings, got {other:?}"),
+        }
     }
 
     #[test]

@@ -396,6 +396,37 @@ mod tests {
         chunks.remove(0)
     }
 
+    /// Known answers for the Ed25519 to X25519 conversion that envelopes
+    /// are sealed and opened with. A peer on one RPM must open envelopes
+    /// sealed by a peer on another, so a dependency bump (ed25519-dalek,
+    /// curve25519-dalek, crypto_box) must not change these bytes. Recorded
+    /// on ed25519-dalek 2.2.0 (CI run 47022391624).
+    const KAT_BOX_SECRET_HEX: &str =
+        "2fad39fefd7fa3e200a9c626eef599e61a2d055c48a8288a4e7e4c4bca3928f8";
+    const KAT_BOX_PUBLIC_HEX: &str =
+        "761d88ec830413919dfe9d4d1d56f17e653c8c994082df5b137b90a0ae6edf74";
+
+    #[test]
+    fn identity_to_box_key_conversion_is_stable() {
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let identity = SigningKey::from_bytes(&[7u8; 32]);
+        let secret = ed25519_priv_to_box_priv(&identity);
+        let from_secret = secret.public_key();
+        let from_public = ed25519_pub_to_box_pub(identity.verifying_key().as_bytes()).unwrap();
+        assert_eq!(
+            from_secret.as_bytes(),
+            from_public.as_bytes(),
+            "the secret and public conversions disagree"
+        );
+        let secret_hex = hex(&secret.to_bytes());
+        let public_hex = hex(from_public.as_bytes());
+        assert_eq!(
+            (secret_hex.as_str(), public_hex.as_str()),
+            (KAT_BOX_SECRET_HEX, KAT_BOX_PUBLIC_HEX),
+            "Ed25519 to X25519 conversion changed"
+        );
+    }
+
     #[test]
     fn chunks_persist_and_reload() {
         let dir = std::env::temp_dir().join(format!("peerdup-rot-{:016x}", rand::random::<u64>()));

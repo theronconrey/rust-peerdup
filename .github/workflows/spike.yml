@@ -32,12 +32,12 @@ jobs:
           dnf -y install git-core rpm-build cargo rust clippy rustfmt
           cargo-rpm-macros dnf-plugins-core dbus-daemon
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install build dependencies
         run: dnf -y builddep rust-peerdup.spec
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -61,6 +61,7 @@ jobs:
         run: |
           cargo fmt --check
           cargo clippy --locked --all-targets --message-format=short -- -D warnings
+          cargo clippy --locked --all-targets --features idle-test-hooks,topic-test-hooks --message-format=short -- -D warnings
           cargo test --locked
 
       - name: Two daemons sync a share (e2e)
@@ -69,8 +70,20 @@ jobs:
           tests/e2e-sync.sh target/debug/rust-peerdup
           tests/e2e-revoke.sh target/debug/rust-peerdup
           tests/e2e-isolation.sh target/debug/rust-peerdup
+          tests/e2e-leave.sh target/debug/rust-peerdup
+          # The idle timeout on test timing needs the test-only feature,
+          # which the RPM never has. The artifact below stays the plain build.
+          cargo build --locked --features idle-test-hooks
+          cp target/debug/rust-peerdup /tmp/rust-peerdup-idle-hooks
+          tests/e2e-idle.sh /tmp/rust-peerdup-idle-hooks
+          # Epoch topics: B's log must show what it receives, which needs
+          # the test-only hook (never in the RPM).
+          cargo build --locked --features topic-test-hooks
+          cp target/debug/rust-peerdup /tmp/rust-peerdup-topic-hooks
+          cargo build --locked
+          tests/e2e-topics.sh /tmp/rust-peerdup-topic-hooks
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rust-peerdup-fedora
           path: target/debug/rust-peerdup
@@ -82,8 +95,8 @@ jobs:
     needs: check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: rust-peerdup-fedora
           path: bin
