@@ -24,9 +24,14 @@ side rather than replacing it, for two reasons:
    single codebase that compiles for all three is easier to ship than
    per-platform variants.
 
-The Python `peerdup` keeps moving on its own track; this repo is free to
-make different design calls (e.g. iroh-blobs instead of libtorrent, p2panda
-instead of a custom transport).
+This repo makes different design calls (iroh-blobs instead of libtorrent,
+p2panda instead of a registry), and it has no registry or relay of its own
+to run. What the Python `peerdup` gives a user (shares by name, `status`
+and `watch`, a top-bar extension) is the measure for this one, and mostly
+isn't here yet: see "Scope" in [`ROADMAP.md`](ROADMAP.md).
+
+A share is for your own machines and people you trust: members are
+trusted until they are revoked or leave ([`SECURITY.md`](SECURITY.md)).
 
 ## Status
 

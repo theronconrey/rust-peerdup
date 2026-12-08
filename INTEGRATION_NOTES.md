@@ -569,6 +569,16 @@ Ciphertext lives in the iroh-blobs store, not in the share root (see
 "Transport: iroh-blobs"). The layout from before that, a ciphertext copy
 under `<root>/.peerdup/encrypted/`, is in HISTORY.md.
 
+### Trust: members are trusted (decided Dec 8, 2026)
+Who the encryption and the membership log defend against: everyone who is
+not a member, and members after they are revoked or leave. Not members
+while they are members; `SECURITY.md` ("Who is trusted") is the statement
+and ROADMAP.md ("Scope") what follows from it. Some code here does defend
+against a current member (the clock limit and generations, the checks on
+last-seen views). It stays correct and tested until someone decides to
+take it out, but don't add to it, and don't take a member's possible
+misbehaviour as a reason for a new mechanism.
+
 ### Threat model: wire-only
 peerdup encrypts **what leaves the machine**: the blobs in the iroh-blobs
 store and everything served from it. The user's working copy in the share

@@ -29,6 +29,26 @@ available.
 rust-peerdup is pre-1.0. Only the latest release and `main` get security
 fixes.
 
+## Who is trusted
+
+A share is for your own machines and people you trust.
+
+- **Members are trusted** for as long as they are members. rust-peerdup
+  does not try to protect a share from a member who is still in it: a
+  member with write access can change or delete the share's files, and a
+  misbehaving member can disrupt sync for the others. The answer to that
+  is `share-revoke`.
+- **A revoked member, or one that left, is not trusted** from then on. It
+  keeps what it already had, and must not be able to read what is added
+  afterwards or to connect.
+- **Nobody else is trusted**: other machines on the network, relays, and
+  anyone without an invite must learn neither file contents nor names,
+  and must not be able to change a share or who is in it.
+
+A report about something a current member can do to its own share is
+welcome but will usually be answered with "revoke them". A report about
+what a revoked member, a relay or an outsider can do is a vulnerability.
+
 ## Known limitations
 
 These are known and tracked, so they don't need a report (new angles on
