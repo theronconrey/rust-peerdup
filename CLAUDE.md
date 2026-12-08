@@ -95,6 +95,14 @@ between runs, you'll appear as a "new peer" in everyone else's clocks
 and concurrent-edit detection breaks. The `identity::load_or_create`
 helper handles this; don't bypass it.
 
+A clock is also in a generation (the `"generation"` entry, absent for 0),
+and clocks are only compared within one. An Owner starts the next with
+`share-reset-clocks` when a share's clocks have been driven to their
+limit (`clockgen.rs`; INTEGRATION_NOTES.md, "Clock generations"). If you
+add a path that takes in a remote clock, keep the generation check that
+the announce handler in `daemon::sync_loop` does, or an old generation's
+entries come back into the new clock.
+
 ### Encryption keys never delete
 `KeyRing` (in `crypto.rs`) holds all keys ever generated for a share,
 indexed by epoch. Each ciphertext blob carries its epoch in an 8-byte

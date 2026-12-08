@@ -3,6 +3,7 @@ use crate::access::Access;
 use crate::announce::{self, Announce};
 use crate::auth::{self, AuthRole, AuthState, MemberId, SignedOp};
 use crate::clock::{ClockOrdering, VectorClock};
+use crate::clockgen::{self, ClockReset};
 use crate::crypto::{self, InstallOutcome, KeyRing};
 use crate::epochs;
 use crate::idle::{self, MemberActivity};
@@ -81,6 +82,11 @@ pub enum ShareCommand {
     },
     RotateKey {
         reply: oneshot::Sender<Result<u64 /* new_epoch */>>,
+    },
+    /// Start the share's clocks again in the next generation
+    /// (`clockgen.rs`). Owners only.
+    ResetClocks {
+        reply: oneshot::Sender<Result<u64 /* new generation */>>,
     },
     Members {
         reply: oneshot::Sender<Result<Vec<(MemberId, AuthRole)>>>,
@@ -1005,6 +1011,26 @@ async fn sync_loop(
         )
         .await?
     };
+    // The share's clock generation (`clockgen.rs`): the Owner-signed record
+    // that started it, and our clock brought into it. A record made while
+    // the daemon was stopped (`share-reset-clocks --data-dir`) takes
+    // effect here.
+    let mut clock_reset: Option<ClockReset> = clockgen::load(&data_dir, &config.id)
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = ?e, share_id = %config.id,
+                "could not load the share's clock reset record; staying in generation 0 until an Owner's record arrives");
+            None
+        });
+    if let Some(s) = state.as_mut() {
+        let clock_gen = clockgen::generation_of(clock_reset.as_ref());
+        if enter_generation(s, clock_gen, &peer_id_hex) {
+            tracing::info!(share_id = %config.id, generation = clock_gen,
+                "the share's clocks were reset by an Owner; started a new clock for this node's files");
+            if let Err(e) = persist(&data_dir, &config.id, s) {
+                tracing::warn!(error = ?e, "could not persist state");
+            }
+        }
+    }
     if let Some(s) = &state {
         publish_sync_announce(
             &content.handle,
@@ -1207,7 +1233,14 @@ async fn sync_loop(
                     let k = key.read().await;
                     publish_current(&config, &transfer, &root, &data_dir, &peer_id_hex, &k, required, state.as_ref(), &mut cache).await
                 };
-                if let Some(s) = handle_published(outcome, &config.id, &content.handle, &identity, group_id, &auth_state, required, &mut held_back).await {
+                if let Some(mut s) = handle_published(outcome, &config.id, &content.handle, &identity, group_id, &auth_state, required, &mut held_back).await {
+                    // A first version, made from nothing, starts in the
+                    // share's generation like any other.
+                    if enter_generation(&mut s, clockgen::generation_of(clock_reset.as_ref()), &peer_id_hex) {
+                        if let Err(e) = persist(&data_dir, &config.id, &s) {
+                            tracing::warn!(error = ?e, "could not persist state");
+                        }
+                    }
                     state = Some(s);
                 }
             }
@@ -1225,6 +1258,9 @@ async fn sync_loop(
                 }
                 if let Some(s) = &idle_state.settings {
                     publish_msg(&content.handle, ShareMsg::Settings(s.clone()), &config.id, "settings").await;
+                }
+                if let Some(r) = &clock_reset {
+                    publish_msg(&content.handle, ShareMsg::ClockReset(r.clone()), &config.id, "clock reset").await;
                 }
                 // Members with an open connection through the gate are online.
                 let now = skew::wall_now();
@@ -1261,6 +1297,16 @@ async fn sync_loop(
                                 idle_state.settings = Some(again);
                             }
                             Err(e) => tracing::warn!(error = ?e, share_id = %config.id, "could not save the share's settings"),
+                        }
+                    }
+                    if let Some(again) = clockgen::resign_if_stale(clock_reset.as_ref(), &auth_state, group_id, &identity) {
+                        match clockgen::save(&data_dir, &config.id, &again) {
+                            Ok(()) => {
+                                tracing::info!(share_id = %config.id, generation = again.generation,
+                                    "signed the share's clock reset again: its author is no longer an Owner");
+                                clock_reset = Some(again);
+                            }
+                            Err(e) => tracing::warn!(error = ?e, share_id = %config.id, "could not save the share's clock reset"),
                         }
                     }
                 }
@@ -1336,7 +1382,29 @@ async fn sync_loop(
                     &mut idle_state,
                 ).await;
                 match next {
-                    AfterCommand::Continue => {}
+                    AfterCommand::Continue => {
+                        // `share-reset-clocks` saved a new record: take it up.
+                        match clockgen::load(&data_dir, &config.id) {
+                            Ok(Some(r)) if r.generation > clockgen::generation_of(clock_reset.as_ref()) => {
+                                let clock_gen = r.generation;
+                                clock_reset = Some(r);
+                                // Whatever is being fetched is from the old generation.
+                                fetch = None;
+                                if let Some(s) = state.as_mut() {
+                                    if enter_generation(s, clock_gen, &peer_id_hex) {
+                                        if let Err(e) = persist(&data_dir, &config.id, s) {
+                                            tracing::warn!(error = ?e, "could not persist state");
+                                        }
+                                    }
+                                }
+                                tracing::info!(share_id = %config.id, generation = clock_gen,
+                                    "reset the share's clocks; telling the members");
+                            }
+                            Ok(_) => {}
+                            Err(e) => tracing::warn!(error = ?e, share_id = %config.id,
+                                "could not read the share's clock reset record"),
+                        }
+                    }
                     AfterCommand::Exit => {
                         access.remove_share(&config.id).await;
                         return Ok(());
@@ -1474,6 +1542,37 @@ async fn sync_loop(
                         }
                         continue;
                     }
+                    ShareMsg::ClockReset(incoming) => {
+                        match clockgen::accept(clock_reset.as_ref(), &incoming, &auth_state, group_id) {
+                            Ok(true) => {
+                                if let Err(e) = clockgen::save(&data_dir, &config.id, &incoming) {
+                                    tracing::warn!(error = ?e, share_id = %config.id, "could not save the share's clock reset");
+                                }
+                                let went_up = incoming.generation > clockgen::generation_of(clock_reset.as_ref());
+                                let clock_gen = incoming.generation;
+                                let author = incoming.author;
+                                clock_reset = Some(incoming);
+                                if went_up {
+                                    // Whatever is being fetched or waits is
+                                    // from the old generation.
+                                    fetch = None;
+                                    next = None;
+                                    if let Some(s) = state.as_mut() {
+                                        if enter_generation(s, clock_gen, &peer_id_hex) {
+                                            if let Err(e) = persist(&data_dir, &config.id, s) {
+                                                tracing::warn!(error = ?e, "could not persist state");
+                                            }
+                                        }
+                                    }
+                                    tracing::info!(share_id = %config.id, generation = clock_gen, author = %author.to_hex(),
+                                        "the share's clocks were reset by an Owner; started a new clock for this node's files");
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(e) => tracing::debug!(error = %e, share_id = %config.id, "ignoring a clock reset"),
+                        }
+                        continue;
+                    }
                     ShareMsg::KeyRotation(rot) => {
                         if let Err(e) = apply_key_rotation(
                             rot,
@@ -1504,6 +1603,17 @@ async fn sync_loop(
                     let now = skew::wall_now();
                     idle_state.seen.observe(signer, ann.timestamp.timestamp(), now);
                 }
+                // Clocks are only compared within one generation. An older
+                // one is from a member that hasn't heard of the reset yet
+                // (it gets the record on the next tick); a newer one we
+                // can't check until an Owner's record for it arrives.
+                let clock_gen = clockgen::generation_of(clock_reset.as_ref());
+                if ann.clock.generation() != clock_gen {
+                    tracing::debug!(share_id = %config.id, provider = %ann.provider,
+                        theirs = ann.clock.generation(), ours = clock_gen,
+                        "ignoring an announce from another clock generation");
+                    continue;
+                }
                 if refused.contains(&ann.manifest) {
                     tracing::debug!(share_id = %config.id, manifest = %ann.manifest,
                         "ignoring a re-announce of a version refused for its key epoch");
@@ -1533,6 +1643,18 @@ async fn sync_loop(
                         if let Err(e) = persist(&data_dir, &config.id, s) {
                             tracing::warn!(error = ?e, "could not persist state");
                         }
+                    }
+                }
+                // The same files under a clock ours doesn't cover (after a
+                // reset every member is in that position): nothing to fetch.
+                if let Some(s) = state.as_mut() {
+                    if merge_same_files(s, &remote) {
+                        tracing::info!(share_id = %config.id, provider = %remote.provider, clock = ?s.clock.0,
+                            "a member has the same files as this node: merged its clock, nothing to fetch");
+                        if let Err(e) = persist(&data_dir, &config.id, s) {
+                            tracing::warn!(error = ?e, "could not persist state");
+                        }
+                        continue;
                     }
                 }
                 match judge(&config.id, state.as_ref(), &remote) {
@@ -1614,7 +1736,8 @@ async fn sync_loop(
                         },
                     },
                 }
-                if let Some(queued) = next.take() {
+                let clock_gen = clockgen::generation_of(clock_reset.as_ref());
+                if let Some(queued) = next.take().filter(|q| q.clock.generation() == clock_gen) {
                     match judge(&config.id, state.as_ref(), &queued) {
                         Verdict::Fetch { .. } if refused.contains(&queued.manifest) => {}
                         Verdict::Fetch { .. } => {
@@ -1839,6 +1962,20 @@ async fn handle_share_command(
             let _ = reply.send(result);
             AfterCommand::Continue
         }
+        ShareCommand::ResetClocks { reply } => {
+            // Only the record is made here. The share loop takes it up as
+            // soon as this returns (`sync_loop`, after a command), and
+            // starts the new clock.
+            let group_id = auth::group_id_for(&config.id);
+            let result = clockgen::load(data_dir, &config.id)
+                .and_then(|held| clockgen::next(held.as_ref(), auth_state, group_id, identity))
+                .and_then(|record| {
+                    clockgen::save(data_dir, &config.id, &record)?;
+                    Ok(record.generation)
+                });
+            let _ = reply.send(result);
+            AfterCommand::Continue
+        }
         ShareCommand::Members { reply } => {
             let group_id = auth::group_id_for(&config.id);
             let mut members = auth_state.members(group_id);
@@ -2059,6 +2196,7 @@ fn reply_while_leaving(cmd: ShareCommand, share_id: &str) -> bool {
         }
         ShareCommand::Revoke { reply, .. }
         | ShareCommand::RotateKey { reply }
+        | ShareCommand::ResetClocks { reply }
         | ShareCommand::Prune { reply, .. } => {
             let _ = reply.send(Err(leaving()));
         }
@@ -2954,6 +3092,44 @@ fn judge(share_id: &str, state: Option<&ShareState>, remote: &RemoteVersion) -> 
                 Verdict::Fetch { concurrent: true }
             }
         }
+    }
+}
+
+/// Bring `state`'s clock into the share's clock generation: if it is in an
+/// earlier one, drop it and start a new clock for the files as they are,
+/// with one edit by this node. Returns whether it did. The files, their
+/// version hash and the time of the version stay as they were; only the
+/// counting starts again (`clockgen.rs`).
+fn enter_generation(state: &mut ShareState, generation: u64, peer_id_hex: &str) -> bool {
+    if state.clock.generation() >= generation {
+        return false;
+    }
+    let mut clock = VectorClock::in_generation(generation);
+    clock.increment(peer_id_hex);
+    state.clock = clock;
+    true
+}
+
+/// A remote version with exactly our files (the same version hash) whose
+/// clock ours doesn't already cover: take its clock into ours and fetch
+/// nothing, since there is nothing to get. Returns whether it did. The
+/// other side now has what we have, so our files become the base that
+/// later concurrent edits are measured against.
+///
+/// After a clock reset every member is here: each has a new clock with
+/// only itself in it, concurrent with everyone else's. Without this each
+/// pair would fetch the whole share from one another to find it unchanged.
+fn merge_same_files(state: &mut ShareState, remote: &RemoteVersion) -> bool {
+    if state.version_hash != remote.version_hash {
+        return false;
+    }
+    match state.clock.compare(&remote.clock) {
+        ClockOrdering::Concurrent | ClockOrdering::OtherDominates => {
+            state.clock.merge(&remote.clock);
+            state.base = state.manifest.clone();
+            true
+        }
+        ClockOrdering::Equal | ClockOrdering::SelfDominates => false,
     }
 }
 
@@ -4173,6 +4349,68 @@ mod tests {
             std::fs::read(copy.join("never-recorded.txt")).unwrap(),
             b"mine"
         );
+    }
+
+    #[test]
+    fn a_reset_starts_a_new_clock_for_the_same_files() {
+        let me = "cc".repeat(32);
+        let mut s = state(files(&[("a.txt", b"v1")]), FileMap::new());
+        s.clock.increment(&"aa".repeat(32));
+        s.clock.increment(&"bb".repeat(32));
+        let before = (s.version_hash.clone(), s.timestamp, s.manifest.clone());
+        // Generation 0 is where every clock starts: nothing to do.
+        assert!(!enter_generation(&mut s, 0, &me));
+        assert_eq!(s.clock.0.len(), 2);
+
+        assert!(enter_generation(&mut s, 2, &me));
+        assert_eq!(s.clock.generation(), 2);
+        // The generation and this node's one edit; the old counts are gone.
+        assert_eq!(s.clock.0.len(), 2);
+        assert_eq!(s.clock.0.get(&me), Some(&1));
+        // The files and when they were made are what they were.
+        assert_eq!(
+            (s.version_hash.clone(), s.timestamp, s.manifest.clone()),
+            before
+        );
+        // Already there, or past it: left alone.
+        assert!(!enter_generation(&mut s, 2, &me));
+        assert!(!enter_generation(&mut s, 1, &me));
+        assert_eq!(s.clock.generation(), 2);
+    }
+
+    #[test]
+    fn members_with_the_same_files_merge_their_clocks_without_a_fetch() {
+        let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+        let mut ours = state(files(&[("a.txt", b"v1")]), FileMap::new());
+        ours.clock = VectorClock::in_generation(1);
+        ours.clock.increment(&a);
+        // After a reset the other member has the same files and a clock
+        // with only itself in it.
+        let mut theirs = remote();
+        theirs.version_hash = ours.version_hash.clone();
+        theirs.clock = VectorClock::in_generation(1);
+        theirs.clock.increment(&b);
+        assert_eq!(ours.clock.compare(&theirs.clock), ClockOrdering::Concurrent);
+
+        assert!(merge_same_files(&mut ours, &theirs));
+        assert_eq!(
+            ours.clock.compare(&theirs.clock),
+            ClockOrdering::SelfDominates
+        );
+        assert_eq!(ours.clock.generation(), 1);
+        assert_eq!(ours.base, ours.manifest);
+        // The same announce again has nothing more to give.
+        assert!(!merge_same_files(&mut ours, &theirs));
+
+        // Different files are not merged: the usual rules decide.
+        let mut other = remote();
+        other.clock = VectorClock::in_generation(1);
+        other.clock.increment(&b);
+        other.clock.increment(&b);
+        assert_ne!(other.version_hash, ours.version_hash);
+        let clock_before = ours.clock.clone();
+        assert!(!merge_same_files(&mut ours, &other));
+        assert_eq!(ours.clock, clock_before);
     }
 
     #[test]

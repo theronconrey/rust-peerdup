@@ -413,7 +413,8 @@ Unsigned announces (`share_announce_v2`, `share_announce`) are ignored.
 
 Bounds checked before the signature (`Announce::verify`):
 - at most 1,024 clock entries;
-- every clock key is a peer id, 64 lowercase hex characters;
+- every clock key is a peer id, 64 lowercase hex characters, or the
+  clock's generation (`clock::GENERATION_KEY`, see "Clock generations");
 - every clock value is at most 2^40 (`MAX_CLOCK_VALUE`).
   `VectorClock::increment` saturates, so before this bound a Writer
   could send `u64::MAX` and every later version, ours included, would
@@ -424,6 +425,12 @@ Bounds checked before the signature (`Announce::verify`):
   Peers whose clocks are more than 10 minutes apart see the faster one's
   announces refused until the slower clock catches up; keep NTP on.
 
+Checked after the signature and the signer's role: every peer id in the
+clock is a current or removed member of the share (`AuthState::
+ever_members`). A clock counts members' edits, so an entry for anyone
+else is made up, and 1,024 made-up entries would leave no room for a
+member's own.
+
 Each send also carries a random `nonce` outside the signature. Gossip drops
 repeated messages, and Ed25519 signatures are deterministic, so without it
 the 10-second re-announces of one version are byte-identical and only the
@@ -431,6 +438,72 @@ first is delivered; a receiver whose fetch failed then never retries.
 `tests/e2e-revoke.sh` caught exactly that: a Reader got the post-revocation
 announce a second before the rotated key, failed to decrypt, and never saw
 the version again.
+
+## Clock generations (wire v7, `src/clockgen.rs`)
+
+**The problem.** A vector clock only grows, and a signer's word is all
+there is for the entries of other peers. The 2^40 bound on clock values
+(above) was added because `u64::MAX` saturates; it moved the cliff, it
+didn't remove it. A Writer could announce a version whose clock puts
+*every member's* entry at exactly 2^40. That passes, every receiver
+merges it, and each member's next edit is then 2^40 + 1, which everyone
+refuses as "above the limit". Nobody can publish again, and removing the
+Writer changes nothing, because the clock is already in everyone's state.
+No receiver can tell such a clock from an honest one: a member that was
+away may really have made a million edits.
+
+**Prevention was looked at and dropped.** Capping how far one announce
+may raise another peer's entry either leaves the attack practical (a big
+cap) or refuses an honest peer that was offline through many edits (a
+small one), and that refusal would itself be permanent. So the fix is
+recovery.
+
+**Generations.** Every clock is in a generation: an entry of its own in
+the clock map (`"generation"`, absent for 0), so it is covered by the
+announce's signature and saved with the version in `state.json`, and no
+struct changed shape. A node handles announces only from its own
+generation; others are dropped at debug level.
+
+An Owner starts the next generation with `share-reset-clocks <id>`
+(`ShareResetClocks` on D-Bus; with `--data-dir` it takes effect when the
+daemon starts). That signs a `ClockReset { generation, author }` over the
+share's group id, kept in `<share>/clock_reset.bin` and sent on the
+content topic every announce tick, as the settings record is. A member
+accepts it if it verifies, its author is an Owner in the member's own
+view, and its generation is above the member's. Then
+(`daemon::enter_generation`) the member drops its clock and starts one in
+the new generation with a single edit of its own. Its files, their
+version hash and the version's timestamp don't change. A fetch that is
+running or queued is dropped: it is from the old generation.
+
+A Writer that writes a later generation into its own clock is not heard:
+nobody has an Owner's record for it. The record is not in tickets; a
+joiner hears it within one tick, and until then ignores (and is ignored
+by) the members' announces.
+
+**After a reset** every member has a new clock that names only itself, so
+every pair is concurrent.
+- Members with the same files (the same version hash) merge their clocks
+  and fetch nothing (`daemon::merge_same_files`). This also applies
+  outside a reset, whenever a peer announces our exact files under a
+  clock ours doesn't cover; before, that was a full fetch that changed
+  nothing.
+- Members whose files differ go through last-writer-wins as for any
+  concurrent pair: the newer version keeps the names, the other side's
+  changes become conflict copies. A reset loses nothing, but on a share
+  where some member was behind it will produce copies.
+
+**A record whose author was removed** would be refused by a member that
+hasn't accepted it yet. The designated Owner signs the same generation
+again (`clockgen::resign_if_stale`), and a re-signed record replaces the
+stale one at the same generation without starting new clocks.
+
+**What it doesn't do.** It doesn't stop the poisoning, and a poisoned
+share needs an Owner to notice (every announce is refused with "above the
+limit", or "never a member") and to reset, ideally after revoking the
+Writer responsible, or the same Writer can do it again. A v6 peer can't
+take part: it refuses any clock with a generation entry as "not a peer
+id", hence the version bump.
 
 ## Gossip message size and wire format v4
 

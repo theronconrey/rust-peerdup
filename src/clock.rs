@@ -14,9 +14,29 @@ pub enum ClockOrdering {
     Concurrent,
 }
 
+/// Key of the clock entry that holds the share's clock generation
+/// (`clockgen.rs`). Not a peer id, so it can't collide with one; absent in
+/// generation 0, so clocks from before generations are unchanged.
+pub const GENERATION_KEY: &str = "generation";
+
 impl VectorClock {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty clock in `generation`.
+    pub fn in_generation(generation: u64) -> Self {
+        let mut clock = Self::new();
+        if generation > 0 {
+            clock.0.insert(GENERATION_KEY.to_string(), generation);
+        }
+        clock
+    }
+
+    /// The generation this clock is in: 0 unless the share's clocks were
+    /// reset. Two clocks are only compared within one generation.
+    pub fn generation(&self) -> u64 {
+        self.0.get(GENERATION_KEY).copied().unwrap_or(0)
     }
 
     pub fn increment(&mut self, peer: &str) {
@@ -109,5 +129,21 @@ mod tests {
         assert_eq!(b.0.get("p1"), Some(&2));
         assert_eq!(b.0.get("p2"), Some(&1));
         assert_eq!(b.0.get("p3"), Some(&1));
+    }
+
+    #[test]
+    fn a_clock_carries_its_generation_through_edits_and_merges() {
+        assert_eq!(VectorClock::new().generation(), 0);
+        assert_eq!(VectorClock::in_generation(0), VectorClock::new());
+        let mut a = VectorClock::in_generation(3);
+        let mut b = VectorClock::in_generation(3);
+        assert_eq!(a.generation(), 3);
+        assert_eq!(a.compare(&b), ClockOrdering::Equal);
+        a.increment("p1");
+        b.increment("p2");
+        assert_eq!(a.compare(&b), ClockOrdering::Concurrent);
+        a.merge(&b);
+        assert_eq!(a.generation(), 3);
+        assert_eq!(a.compare(&b), ClockOrdering::SelfDominates);
     }
 }

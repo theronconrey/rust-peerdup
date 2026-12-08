@@ -191,6 +191,19 @@ rust-peerdup share-members <share-id>                    # shows the timeout and
 rust-peerdup share-prune <share-id> --idle 60d           # lists, asks, removes in one batch
 ```
 
+If a share stops syncing and every announce in the log is refused with
+"above the limit" or "never a member", its version clocks have been driven
+to their limit (a Writer can do that). An Owner starts them again; revoke
+that Writer first:
+
+```bash
+rust-peerdup share-reset-clocks <share-id>               # Owners only
+```
+
+Every member keeps its files. Members whose files are the same carry on
+without copying anything; where they differ, the newer version wins and
+the other side's changes are kept as conflict copies.
+
 Durations are a number and `d`, `w`, `m` (30 days) or `y`. Invites carry
 the timeout, and `share-join` prints it. What last-seen times reveal, and
 what a member can and can't do with them, is in `SECURITY.md`.

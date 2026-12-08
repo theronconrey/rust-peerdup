@@ -5,6 +5,7 @@ mod auth;
 mod bootstrap;
 mod client;
 mod clock;
+mod clockgen;
 mod crypto;
 mod daemon;
 mod data_dir;
@@ -156,6 +157,14 @@ enum Cmd {
     /// it to the keyring (as a new epoch). Old ciphertexts encrypted under
     /// previous epochs remain decryptable.
     ShareRotateKey { id: String },
+    /// Start a share's version clocks again (Owners only). For a share
+    /// that stopped syncing because of its clocks: every announce is
+    /// refused, with "above the limit" or "never a member" in the log.
+    /// Every member keeps its files and starts counting versions afresh.
+    /// Members whose files are the same carry on without copying anything;
+    /// where two members' files differ, the newer version wins and the
+    /// other side's changes are kept as conflict copies.
+    ShareResetClocks { id: String },
     /// Print an invitation ticket for a share. Adds the invitee to the
     /// share's auth group as a side effect.
     ShareInvite {
@@ -283,6 +292,10 @@ async fn main() -> Result<()> {
         Cmd::ShareRotateKey { id } => match direct_dir {
             Some(dd) => cmd_share_rotate_key_direct(dd, id),
             None => cmd_share_rotate_key(id).await,
+        },
+        Cmd::ShareResetClocks { id } => match direct_dir {
+            Some(dd) => cmd_share_reset_clocks_direct(dd, id),
+            None => cmd_share_reset_clocks(id).await,
         },
         Cmd::ShareInvite {
             id,
@@ -568,6 +581,14 @@ async fn cmd_share_rotate_key(id: String) -> Result<()> {
     let new_epoch = client.share_rotate_key(&id).await?;
     println!("Rotated share {id}: new epoch is {new_epoch}");
     println!("The daemon sends the new key to the other members on the next announce tick.");
+    Ok(())
+}
+
+async fn cmd_share_reset_clocks(id: String) -> Result<()> {
+    let client = client::DaemonClient::connect().await?;
+    let generation = client.share_reset_clocks(&id).await?;
+    println!("Reset the clocks of share {id}: they are now in generation {generation}");
+    println!("The daemon tells the other members on the next announce tick.");
     Ok(())
 }
 
@@ -922,6 +943,26 @@ fn cmd_share_list_direct(data_dir: PathBuf) -> Result<()> {
     Ok(())
 }
 
+fn cmd_share_reset_clocks_direct(data_dir: PathBuf, id: String) -> Result<()> {
+    let _lock = lock_for_direct_write(&data_dir)?;
+    let configs = share::load_all(&data_dir)?;
+    if !configs.iter().any(|c| c.id == id) {
+        return Err(anyhow!("share {id} not found"));
+    }
+    let identity = identity::load_or_create(&data_dir::identity_path(&data_dir))?;
+    let group_id = auth::group_id_for(&id);
+    let auth_state = auth::load(&data_dir, &id)?;
+    let held = clockgen::load(&data_dir, &id)?;
+    let record = clockgen::next(held.as_ref(), &auth_state, group_id, &identity)?;
+    clockgen::save(&data_dir, &id, &record)?;
+    println!(
+        "Reset the clocks of share {id}: they are now in generation {}",
+        record.generation
+    );
+    println!("The daemon starts the new clock and tells the other members when it starts.");
+    Ok(())
+}
+
 fn cmd_share_rotate_key_direct(data_dir: PathBuf, id: String) -> Result<()> {
     let _lock = lock_for_direct_write(&data_dir)?;
     let configs = share::load_all(&data_dir)?;
@@ -972,7 +1013,12 @@ fn cmd_share_peers_direct(data_dir: PathBuf, id: String) -> Result<()> {
         println!("share {id}: no peer activity recorded yet");
         return Ok(());
     };
-    let mut peers: Vec<(&String, &u64)> = state.clock.0.iter().collect();
+    let mut peers: Vec<(&String, &u64)> = state
+        .clock
+        .0
+        .iter()
+        .filter(|(k, _)| k.as_str() != clock::GENERATION_KEY)
+        .collect();
     peers.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
     println!("{:<66} {:>9} ", "PEER_ID", "VERSIONS");
     for (peer, ctr) in peers {
