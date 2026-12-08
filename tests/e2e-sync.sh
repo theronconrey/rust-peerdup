@@ -119,6 +119,19 @@ rm "$ROOT_A/docs/blob.bin"
 wait_for "deletion is applied at B" test ! -e "$ROOT_B/docs/blob.bin"
 wait_for "trees agree after the deletion" same_tree
 
+info "A path that changes kind"
+# new/deeper/file.txt is on both sides. Swapped quickly, so A publishes the
+# change as one version where it can; either way B has to end up the same.
+rm -r "$ROOT_A/new"
+echo "now a file" > "$ROOT_A/new"
+wait_for "a folder that became a file arrives at B" test -f "$ROOT_B/new"
+wait_for "trees agree after the folder became a file" same_tree
+rm "$ROOT_A/new"
+mkdir -p "$ROOT_A/new/again"
+echo "a folder again" > "$ROOT_A/new/again/f.txt"
+wait_for "a file that became a folder arrives at B" test -f "$ROOT_B/new/again/f.txt"
+wait_for "trees agree after the file became a folder" same_tree
+
 info "Fetching a ${BIG_MB} MiB file while its provider stalls"
 fetches_before="$(count "fetching a large file" "$LOG_B")"
 applied_before="$(count "applied remote version" "$LOG_B")"
@@ -180,6 +193,12 @@ ok "same.txt has '$winner'; the conflict copy has the losing '$copy'"
 if find "$ROOT_A" "$ROOT_B" -name '*.peerdup-tmp' | grep -q .; then
     fail "staging files left in a share root"
 fi
+# Fetched versions are staged under .peerdup/staging and moved from there.
+for r in "$ROOT_A" "$ROOT_B"; do
+    if [ -d "$r/.peerdup/staging" ] && find "$r/.peerdup/staging" -mindepth 1 | grep -q .; then
+        fail "a staging directory was left in $r/.peerdup/staging"
+    fi
+done
 ok "no staging files left behind"
 
 info "Resetting the share's clocks"

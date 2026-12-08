@@ -16,7 +16,7 @@ use crate::skew::{self, ClockSamples, Estimate};
 use crate::ticket::{self, Ticket, TICKET_VERSION};
 use crate::tombstone::{self, Tombstone};
 use crate::topics::{self, Drain, Heard};
-use crate::transfer::{self, BlobCache, FileHash, Transfer, PEERDUP_DIR_NAME};
+use crate::transfer::{self, BlobCache, FileHash, Transfer, OLD_STAGING_SUFFIX, PEERDUP_DIR_NAME};
 use crate::wire::{self, ShareMsg};
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
@@ -3008,8 +3008,9 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> 
             // it at any depth too).
             continue;
         }
-        if name.to_string_lossy().ends_with(".peerdup-tmp") {
-            // A fetched file still being staged.
+        if name.to_string_lossy().ends_with(OLD_STAGING_SUFFIX) {
+            // A staged file left by a version that staged beside the
+            // destination; manifests can't name these either.
             continue;
         }
         let ft = entry.file_type()?;
@@ -3256,7 +3257,9 @@ fn commit_remote(
         known.get(rel) != Some(disk)
     };
     let now = Utc::now();
-    let mut kept = false;
+    // A path that changes kind comes first: until the file that is in a new
+    // folder's place has gone, nothing under that folder can be looked at.
+    let mut kept = clear_the_way(root, &incoming, recorded, &ours, me_short, now)?;
 
     for (rel, theirs) in &incoming {
         let Some(disk) = hash_existing_file(&root.join(rel))? else {
@@ -3320,11 +3323,113 @@ fn commit_remote(
 
 /// blake3 of a regular file's contents, or `None` if nothing (or not a
 /// regular file) is there.
+/// Make room for a version in which a path changes kind: a file here where
+/// the new version has a folder (`notes` becomes `notes/a.txt`), or a
+/// folder here where it has a file. Without this the version could never
+/// be applied: a folder can't be made where a file is, and a file can't be
+/// renamed onto a folder. Returns whether anything of ours was kept.
+///
+/// Nothing is lost, by the same rule as everywhere in `commit_remote`
+/// (`ours`): a file in the way that holds a change the other side hasn't
+/// seen becomes a conflict copy, otherwise it is removed like any file the
+/// new version dropped. In a folder in the way, files the other side knows
+/// and we didn't change are removed; if anything is left (a change of ours,
+/// or a file peerdup never recorded), the whole folder becomes the
+/// conflict copy, with what is left inside.
+fn clear_the_way(
+    root: &Path,
+    incoming: &FileMap,
+    recorded: &FileMap,
+    ours: &dyn Fn(&Path, &[u8; 32]) -> bool,
+    me_short: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let mut kept = false;
+    for rel in incoming.keys() {
+        // A file where the new version needs a folder: the nearest one to
+        // the root is the only one there can be.
+        let folders: Vec<&Path> = rel
+            .ancestors()
+            .skip(1)
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        for &folder in folders.iter().rev() {
+            let abs = root.join(folder);
+            match std::fs::symlink_metadata(&abs) {
+                Ok(m) if m.is_file() => {
+                    let changed = match hash_existing_file(&abs)? {
+                        Some(disk) => ours(folder, &disk),
+                        None => true,
+                    };
+                    if changed {
+                        keep_as_conflict_copy(root, folder, me_short, now)?;
+                        kept = true;
+                    } else {
+                        std::fs::remove_file(&abs)
+                            .with_context(|| format!("removing {abs:?}, now a folder"))?;
+                        tracing::info!(path = %folder.display(), "removed a file that is now a folder");
+                    }
+                    break;
+                }
+                // A folder: go on down. A symlink: `StagedVersion::commit`
+                // refuses to write through it.
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(anyhow!("checking {abs:?}: {e}")),
+            }
+        }
+
+        // A folder where the new version has a file.
+        let abs = root.join(rel);
+        if !matches!(std::fs::symlink_metadata(&abs), Ok(m) if m.is_dir()) {
+            continue;
+        }
+        for old in recorded.keys().filter(|p| p.starts_with(rel)) {
+            let path = root.join(old);
+            if let Ok(Some(disk)) = hash_existing_file(&path) {
+                if !ours(old.as_path(), &disk) {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        remove_empty_folders(&abs);
+        if std::fs::symlink_metadata(&abs).is_ok() {
+            let copy = keep_as_conflict_copy(root, rel, me_short, now)?;
+            tracing::warn!(path = %rel.display(), copy = %copy.display(),
+                "a folder is now a file on the other side: kept what was ours in it as a conflict copy");
+            kept = true;
+        } else {
+            tracing::info!(path = %rel.display(), "removed a folder that is now a file");
+        }
+    }
+    Ok(kept)
+}
+
+/// Remove `dir` and the folders in it, as far as they are empty.
+fn remove_empty_folders(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                remove_empty_folders(&entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
 fn hash_existing_file(path: &Path) -> Result<Option<[u8; 32]>> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => {}
         Ok(_) => return Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // Not there, or a folder on the way to it is now a file.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None)
+        }
         Err(e) => return Err(anyhow!("checking {path:?}: {e}")),
     }
     let mut file = std::fs::File::open(path).with_context(|| format!("opening {path:?}"))?;
@@ -3424,13 +3529,14 @@ fn spawn_fs_watcher(
                 // Skip events fully inside the shadow dir — those are our
                 // own writes; reacting would make us recompute and re-encrypt
                 // forever.
-                // Staged downloads (`*.peerdup-tmp`) are ours too; their
-                // rename into place still counts, since it names the
-                // destination as well.
+                // Staged downloads are in there too (`.peerdup/staging`);
+                // their rename into place still counts, since it names the
+                // destination as well. `*.peerdup-tmp` is how older
+                // versions staged, beside the destination.
                 let all_in_shadow = !ev.paths.is_empty()
                     && ev.paths.iter().all(|p| {
                         p.components().any(|c| c.as_os_str() == PEERDUP_DIR_NAME)
-                            || p.to_string_lossy().ends_with(".peerdup-tmp")
+                            || p.to_string_lossy().ends_with(OLD_STAGING_SUFFIX)
                     });
                 if !all_in_shadow {
                     let _ = tx.send(());
@@ -4121,6 +4227,128 @@ mod tests {
         assert!(!kept);
         assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"v2");
         assert!(copies(root).is_empty());
+    }
+
+    /// Run `commit_remote` as a fast-forward of `staged` over `current`.
+    fn fast_forward(
+        root: &Path,
+        staged: transfer::StagedVersion,
+        current: &ShareState,
+    ) -> (ShareState, bool) {
+        let (next, _, kept) = commit_remote(
+            root,
+            staged,
+            &remote(),
+            Some(current),
+            &mut BlobCache::default(),
+            false,
+            ME,
+        )
+        .unwrap();
+        (next, kept)
+    }
+
+    /// Entries of `root` whose name marks a conflict copy.
+    fn copy_names(root: &Path) -> Vec<String> {
+        let mut out: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("(conflict from "))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_file_that_became_a_folder_is_replaced() {
+        let td = TmpDir::new("file-to-folder");
+        let root = td.path();
+        write(root, "notes", b"v1");
+        write(root, "keep.txt", b"v1");
+        let current = state(
+            files(&[("notes", b"v1"), ("keep.txt", b"v1")]),
+            FileMap::new(),
+        );
+        let staged = transfer::staged_for_test(
+            root,
+            &[
+                ("notes/a.txt", b"a"),
+                ("notes/sub/b.txt", b"b"),
+                ("keep.txt", b"v1"),
+            ],
+        );
+        let (next, kept) = fast_forward(root, staged, &current);
+        assert!(!kept);
+        assert_eq!(std::fs::read(root.join("notes/a.txt")).unwrap(), b"a");
+        assert_eq!(std::fs::read(root.join("notes/sub/b.txt")).unwrap(), b"b");
+        assert!(copy_names(root).is_empty(), "{:?}", copy_names(root));
+        assert_eq!(next.manifest.len(), 3);
+    }
+
+    #[test]
+    fn a_changed_file_that_became_a_folder_is_kept_as_a_copy() {
+        let td = TmpDir::new("file-to-folder-edit");
+        let root = td.path();
+        write(root, "notes", b"edited here, not announced");
+        let current = state(files(&[("notes", b"v1")]), FileMap::new());
+        let staged = transfer::staged_for_test(root, &[("notes/a.txt", b"a")]);
+        let (_, kept) = fast_forward(root, staged, &current);
+        assert!(kept);
+        assert_eq!(std::fs::read(root.join("notes/a.txt")).unwrap(), b"a");
+        let c = copies(root);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(
+            c[0].0.starts_with("notes (conflict from ") && c[0].1 == b"edited here, not announced"
+        );
+    }
+
+    #[test]
+    fn a_folder_that_became_a_file_is_replaced() {
+        let td = TmpDir::new("folder-to-file");
+        let root = td.path();
+        write(root, "notes/a.txt", b"a");
+        write(root, "notes/sub/b.txt", b"b");
+        let current = state(
+            files(&[("notes/a.txt", b"a"), ("notes/sub/b.txt", b"b")]),
+            FileMap::new(),
+        );
+        let staged = transfer::staged_for_test(root, &[("notes", b"now a file")]);
+        let (next, kept) = fast_forward(root, staged, &current);
+        assert!(!kept);
+        assert_eq!(std::fs::read(root.join("notes")).unwrap(), b"now a file");
+        assert!(copy_names(root).is_empty(), "{:?}", copy_names(root));
+        assert_eq!(next.manifest, files(&[("notes", b"now a file")]));
+    }
+
+    #[test]
+    fn what_was_ours_in_a_folder_that_became_a_file_is_kept() {
+        let td = TmpDir::new("folder-to-file-keep");
+        let root = td.path();
+        write(root, "notes/a.txt", b"a");
+        write(root, "notes/edited.txt", b"edited here");
+        write(root, "notes/never-recorded.txt", b"mine");
+        let current = state(
+            files(&[("notes/a.txt", b"a"), ("notes/edited.txt", b"v1")]),
+            FileMap::new(),
+        );
+        let staged = transfer::staged_for_test(root, &[("notes", b"now a file")]);
+        let (_, kept) = fast_forward(root, staged, &current);
+        assert!(kept);
+        assert_eq!(std::fs::read(root.join("notes")).unwrap(), b"now a file");
+        // The folder itself is the conflict copy, holding only what was ours.
+        let names = copy_names(root);
+        assert_eq!(names.len(), 1, "{names:?}");
+        let copy = root.join(&names[0]);
+        assert!(copy.is_dir() && names[0].starts_with("notes (conflict from "));
+        assert!(!copy.join("a.txt").exists(), "an unchanged file goes");
+        assert_eq!(
+            std::fs::read(copy.join("edited.txt")).unwrap(),
+            b"edited here"
+        );
+        assert_eq!(
+            std::fs::read(copy.join("never-recorded.txt")).unwrap(),
+            b"mine"
+        );
     }
 
     #[test]
