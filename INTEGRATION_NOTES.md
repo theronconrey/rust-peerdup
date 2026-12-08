@@ -28,11 +28,25 @@ almost none of BitTorrent: DHT off, no trackers, no UPnP, one known peer.
 - Receive: connect (30 s timeout), fetch the manifest, decrypt, validate
   it (`validate_manifest`: at most 100,000 entries and 4,096 bytes a
   path, no duplicates, no path that is both a file and a directory of
-  another, nothing absolute or with `..` or `.peerdup`), check it against
-  the announced version hash, then fetch (300 s timeout per blob),
-  decrypt and blake3-check each file and stage it as `*.peerdup-tmp` beside
-  its destination. Only when everything passes are the files renamed in
-  and orphans deleted.
+  another, nothing absolute or with `..` or `.peerdup`, no name ending in
+  `.peerdup-tmp`), check it against the announced version hash, then fetch
+  (300 s timeout per blob), decrypt and blake3-check each file and stage
+  it under `<root>/.peerdup/staging/<random>/`, at its relative path. Only
+  when everything passes are the files renamed in and orphans deleted;
+  the staging directory is removed whether the version is committed or
+  dropped.
+- Staging is outside the tree the files land in (it used to be
+  `<name>.peerdup-tmp` beside each destination) for two reasons. A path
+  can change kind: where `notes` is a file here and the new version has
+  `notes/a.txt`, nothing can be staged beside `notes/a.txt`, and the
+  version could never be applied; the reverse failed at the rename.
+  `daemon::clear_the_way` now moves what is in the way just before the
+  commit (a changed or unrecorded file, or what is left of a folder,
+  becomes a conflict copy). And a manifest could name both `a` and
+  `a.peerdup-tmp`, so one entry's staged file was another's destination
+  and `a` ended up with the other's content after every check had passed.
+  The walk and the watcher still skip `*.peerdup-tmp` (leftovers of an
+  older version), so manifests may not use such names.
 - Size limits, checked before transfer: the provider must prove a blob's
   size (`iroh_blobs::get::request::get_verified_size` checks the last
   chunk against the hash; a blob already complete in our store uses

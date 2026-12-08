@@ -70,6 +70,19 @@ pub const MAX_PATH_BYTES: usize = 4096;
 /// The plaintext walk skips it, and manifest paths may never start with it.
 pub const PEERDUP_DIR_NAME: &str = ".peerdup";
 
+/// Under `<root>/.peerdup`: one directory per fetch, holding the version's
+/// files until they are committed. Inside the root so the final rename
+/// stays on one file system, and inside `.peerdup` so the walk and the
+/// watcher never see it and no manifest path can name it.
+const STAGING_DIR: &str = "staging";
+
+/// How staged files were named before they moved under `.peerdup/staging`:
+/// `<name>.peerdup-tmp` beside the destination. The walk and the watcher
+/// still skip such names (one may be left over from an older version), so a
+/// manifest may not use them either: the file would arrive and then never be
+/// seen again.
+pub const OLD_STAGING_SUFFIX: &str = ".peerdup-tmp";
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ManifestEntry {
     /// Path relative to the share root, `/`-separated.
@@ -153,12 +166,15 @@ pub fn check_version_epochs(
     Ok(())
 }
 
-/// A fetched, verified version, staged next to its final paths. Dropping
-/// it removes every staged file not yet committed, so an error, a timeout
-/// or an aborted fetch task leaves no `*.peerdup-tmp` behind.
+/// A fetched, verified version, staged under `<root>/.peerdup/staging`.
+/// Dropping it removes every staged file not yet committed and its staging
+/// directory, so an error, a timeout or an aborted fetch task leaves
+/// nothing behind.
 pub struct StagedVersion {
-    /// `(final path relative to the root, temp file holding the plaintext)`.
+    /// `(final path relative to the root, staged file holding the plaintext)`.
     staged: Vec<(PathBuf, PathBuf)>,
+    /// This fetch's staging directory, removed on drop.
+    stage: Option<PathBuf>,
     pub files: Vec<FileHash>,
     /// Key epoch of the manifest and of every file blob. The share loop
     /// checks it again against the required epoch before committing,
@@ -174,9 +190,10 @@ pub struct StagedVersion {
 }
 
 impl StagedVersion {
-    fn new(files: Vec<FileHash>, epoch: u64) -> Self {
+    fn new(files: Vec<FileHash>, epoch: u64, stage: Option<PathBuf>) -> Self {
         Self {
             staged: Vec::new(),
+            stage,
             files,
             epoch,
             cache_updates: Vec::new(),
@@ -184,11 +201,14 @@ impl StagedVersion {
         }
     }
 
-    /// Move every staged file into place. A file that can't be moved stays
-    /// staged and is removed when `self` drops.
+    /// Move every staged file into place, making the directories it needs.
+    /// A file that can't be moved stays staged and is removed when `self`
+    /// drops. The caller has cleared the way first: a file where a
+    /// directory is needed, or a directory where a file goes, stops this
+    /// (`daemon::clear_the_way`).
     pub fn commit(mut self, root: &Path) -> Result<()> {
         while let Some((rel, tmp)) = self.staged.last().cloned() {
-            check_parents(root, &rel, false)?;
+            check_parents(root, &rel, true)?;
             let dest = root.join(&rel);
             std::fs::rename(&tmp, &dest)
                 .with_context(|| format!("renaming {tmp:?} -> {dest:?}"))?;
@@ -215,7 +235,27 @@ impl Drop for StagedVersion {
         for (_, tmp) in self.staged.drain(..) {
             let _ = std::fs::remove_file(tmp);
         }
+        if let Some(stage) = self.stage.take() {
+            let _ = std::fs::remove_dir_all(stage);
+        }
     }
+}
+
+/// A fresh staging directory for one fetch, relative to the share root.
+fn new_stage_dir() -> PathBuf {
+    Path::new(PEERDUP_DIR_NAME)
+        .join(STAGING_DIR)
+        .join(format!("{:016x}", rand::random::<u64>()))
+}
+
+/// Write `bytes` as the staged copy of `rel` under `stage` (relative to
+/// `root`), making its directories and refusing a symlink on the way.
+fn stage_file(root: &Path, stage: &Path, rel: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    let inside = stage.join(rel);
+    check_parents(root, &inside, true)?;
+    let tmp = root.join(inside);
+    write_new(&tmp, bytes)?;
+    Ok(tmp)
 }
 
 /// Per-share record of which ciphertext blob holds each file's current
@@ -410,7 +450,7 @@ impl Transfer {
 
     /// Fetch the version `manifest_hex` from `provider_hex`, check it
     /// against `version_hash`, decrypt and verify every file, and stage the
-    /// plaintext next to its destination under `root`. Nothing in the share
+    /// plaintext under `<root>/.peerdup/staging`. Nothing else in the share
     /// root changes until the caller commits the result; if this fails or
     /// is cancelled, the staged files are removed.
     ///
@@ -463,7 +503,8 @@ impl Transfer {
             ));
         }
 
-        let mut staged = StagedVersion::new(files, manifest_epoch);
+        let stage = new_stage_dir();
+        let mut staged = StagedVersion::new(files, manifest_epoch, Some(root.join(&stage)));
         staged.blobs.push(manifest_hash);
         for e in &manifest.entries {
             let rel = manifest_path_to_rel(&e.path)?;
@@ -477,13 +518,12 @@ impl Transfer {
             if blake3::hash(&pt).to_hex().as_str() != e.plain {
                 return Err(anyhow!("{} does not match its manifest hash", e.path));
             }
-            check_parents(root, &rel, true)?;
-            let dest = root.join(&rel);
-            let tmp = staging_path(&dest)?;
-            // Registered before it is written, so a failed write is cleaned
-            // up too.
-            staged.staged.push((rel, tmp.clone()));
-            write_new(&tmp, &pt)?;
+            // Staged outside the tree it will land in, so a path that is a
+            // file here and a folder in the new version (or the reverse)
+            // can be staged at all. A failed write is cleaned up with the
+            // staging directory.
+            let tmp = stage_file(root, &stage, &rel, &pt)?;
+            staged.staged.push((rel, tmp));
             staged
                 .cache_updates
                 .push((e.path.clone(), e.plain.clone(), blob, blob_epoch));
@@ -539,18 +579,18 @@ impl Transfer {
 /// of what the share loop does with one.
 #[cfg(test)]
 pub(crate) fn staged_for_test(root: &Path, files: &[(&str, &[u8])]) -> StagedVersion {
+    let stage = new_stage_dir();
     let mut staged = StagedVersion::new(
         files
             .iter()
             .map(|(p, b)| (PathBuf::from(p), *blake3::hash(b).as_bytes()))
             .collect(),
         1,
+        Some(root.join(&stage)),
     );
     for (p, b) in files {
         let rel = PathBuf::from(p);
-        check_parents(root, &rel, true).unwrap();
-        let tmp = staging_path(&root.join(&rel)).unwrap();
-        write_new(&tmp, b).unwrap();
+        let tmp = stage_file(root, &stage, &rel, b).unwrap();
         staged.staged.push((rel, tmp));
     }
     staged
@@ -687,14 +727,20 @@ fn rel_to_manifest_path(rel: &Path) -> Result<String> {
 
 /// A manifest path from a peer becomes a path under the share root only if
 /// it is relative, has no `..`, `.` or root components, and has no
-/// `.peerdup` component. Anything else is refused (path traversal).
+/// `.peerdup` component (path traversal), and no component the walk would
+/// skip (`OLD_STAGING_SUFFIX`). Anything else is refused.
 pub fn manifest_path_to_rel(path: &str) -> Result<PathBuf> {
     if path.is_empty() || path.contains('\\') || path.contains('\0') {
         return Err(anyhow!("refusing manifest path {path:?}"));
     }
     let mut out = PathBuf::new();
     for part in path.split('/') {
-        if part.is_empty() || part == "." || part == ".." || part == PEERDUP_DIR_NAME {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part == PEERDUP_DIR_NAME
+            || part.ends_with(OLD_STAGING_SUFFIX)
+        {
             return Err(anyhow!("refusing manifest path {path:?}"));
         }
         out.push(part);
@@ -703,15 +749,6 @@ pub fn manifest_path_to_rel(path: &str) -> Result<PathBuf> {
         return Err(anyhow!("refusing manifest path {path:?}"));
     }
     Ok(out)
-}
-
-fn staging_path(dest: &Path) -> Result<PathBuf> {
-    let mut name = dest
-        .file_name()
-        .ok_or_else(|| anyhow!("no file name in {dest:?}"))?
-        .to_os_string();
-    name.push(".peerdup-tmp");
-    Ok(dest.with_file_name(name))
 }
 
 #[cfg(test)]
@@ -729,6 +766,10 @@ mod tests {
             "./a",
             ".peerdup/keys",
             "a\\b",
+            // Names the walk skips: the file would arrive and vanish from view.
+            "a.peerdup-tmp",
+            "dir.peerdup-tmp/x",
+            "dir/.peerdup-tmp",
         ] {
             assert!(manifest_path_to_rel(bad).is_err(), "{bad:?} accepted");
         }
@@ -852,19 +893,21 @@ mod tests {
     #[test]
     fn staged_files_are_removed_unless_committed() {
         let root = scratch("staged");
-        let tmp = root.join("a.txt.peerdup-tmp");
-        write_new(&tmp, b"hello").unwrap();
-        let mut staged = StagedVersion::new(Vec::new(), 1);
-        staged.staged.push((PathBuf::from("a.txt"), tmp.clone()));
+        let staged = staged_for_test(&root, &[("a.txt", b"hello"), ("dir/b.txt", b"b")]);
+        let stage = staged.stage.clone().unwrap();
+        assert!(stage.starts_with(root.join(PEERDUP_DIR_NAME)));
+        assert!(stage.join("a.txt").is_file() && stage.join("dir/b.txt").is_file());
+        // Nothing is in the tree itself until the commit, not even a directory.
+        assert!(!root.join("a.txt").exists() && !root.join("dir").exists());
         drop(staged);
-        assert!(!tmp.exists(), "dropping a staged version must clean up");
+        assert!(!stage.exists(), "dropping a staged version must clean up");
 
-        write_new(&tmp, b"hello").unwrap();
-        let mut staged = StagedVersion::new(Vec::new(), 1);
-        staged.staged.push((PathBuf::from("a.txt"), tmp.clone()));
+        let staged = staged_for_test(&root, &[("a.txt", b"hello"), ("dir/b.txt", b"b")]);
+        let stage = staged.stage.clone().unwrap();
         staged.commit(&root).unwrap();
-        assert!(!tmp.exists());
+        assert!(!stage.exists());
         assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"hello");
+        assert_eq!(std::fs::read(root.join("dir/b.txt")).unwrap(), b"b");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -873,7 +916,7 @@ mod tests {
         let mut cache = BlobCache::default();
         let ours = Hash::new(b"big");
         cache.remember("big.bin".into(), "p-big".into(), ours, 1);
-        let mut staged = StagedVersion::new(vec![(PathBuf::from("a.txt"), [1u8; 32])], 1);
+        let mut staged = StagedVersion::new(vec![(PathBuf::from("a.txt"), [1u8; 32])], 1, None);
         let theirs = Hash::new(b"a");
         staged
             .cache_updates
