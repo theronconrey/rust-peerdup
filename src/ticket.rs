@@ -543,4 +543,39 @@ mod tests {
             .to_string();
         assert!(err.contains("unsupported ticket version"), "{err}");
     }
+
+    /// A ticket is pasted in by the user and may come from anyone. Whatever
+    /// its bytes, `decode` returns a ticket or an error, and a ticket that
+    /// decodes still goes through the auth-log replay without a panic.
+    #[test]
+    fn mutated_tickets_never_panic_the_decoder() {
+        use crate::testrand::Rng;
+        let (_alice, bob, log) = make_log();
+        let valid = ticket_with(log, &bob).encode().unwrap();
+        assert!(Ticket::decode(&valid).is_ok());
+        let raw = URL_SAFE_NO_PAD.decode(&valid).unwrap();
+        for seed in 1..=2000u64 {
+            let mut rng = Rng::new(seed);
+            let mut bytes = raw.clone();
+            match rng.below(3) {
+                0 => {
+                    let i = rng.below(bytes.len());
+                    let bit = rng.below(8);
+                    bytes[i] ^= 1u8 << bit;
+                }
+                1 => {
+                    let keep = rng.below(bytes.len());
+                    bytes.truncate(keep);
+                }
+                _ => {
+                    let n = 1 + rng.below(64);
+                    let noise = rng.bytes(n);
+                    bytes.extend(noise);
+                }
+            }
+            if let Ok(ticket) = Ticket::decode(&URL_SAFE_NO_PAD.encode(&bytes)) {
+                let _ = ticket.verified_auth_state(me(&bob));
+            }
+        }
+    }
 }

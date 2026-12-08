@@ -329,4 +329,117 @@ mod tests {
         let big = chunk_by_size(vec![vec![0u8; 20_000], vec![1u8; 10]], 10_000, Vec::len);
         assert_eq!(big.len(), 2);
     }
+
+    use crate::testrand::Rng;
+
+    #[test]
+    fn chunking_any_items_keeps_them_all_in_order_within_the_budget() {
+        for seed in 1..=300u64 {
+            let mut rng = Rng::new(seed);
+            let budget = 1 + rng.below(4000);
+            let count = rng.below(40);
+            let mut items: Vec<Vec<u8>> = Vec::with_capacity(count);
+            for _ in 0..count {
+                let len = rng.below(1500);
+                items.push(rng.bytes(len));
+            }
+            let chunks = chunk_by_size(items.clone(), budget, Vec::len);
+            assert_eq!(chunks.concat(), items, "seed {seed}");
+            for chunk in &chunks {
+                assert!(!chunk.is_empty(), "seed {seed}: an empty chunk");
+                let used: usize = chunk.iter().map(|i| i.len() + 9).sum();
+                // Only an item that is over the budget by itself may exceed it.
+                assert!(
+                    used <= budget || chunk.len() == 1,
+                    "seed {seed}: {used} bytes in a chunk of {} items, budget {budget}",
+                    chunk.len()
+                );
+            }
+        }
+    }
+
+    /// One valid encoded message of every kind.
+    fn sample_messages() -> Vec<Vec<u8>> {
+        let owner = SigningKey::generate();
+        let member = SigningKey::generate();
+        let group = group_id_for("wire-mutate");
+        let mut state = AuthState::empty_for(group);
+        state.create_group(&owner, group).unwrap();
+        state
+            .add_member(&owner, group, me(&member), AuthRole::Writer)
+            .unwrap();
+
+        let mut clock = crate::clock::VectorClock::new();
+        clock.increment(&owner.verifying_key().to_hex());
+        let announce = Announce::sign(
+            &owner,
+            group,
+            "aa".repeat(32),
+            "bb".repeat(32),
+            clock,
+            chrono::Utc::now(),
+        );
+        let key = [0x5au8; crate::crypto::KEY_LEN];
+        let ids = [me(&member)];
+        let chunks =
+            rotation::build_chunks(&owner, group, 2, &key, &ids, rotation::ENVELOPES_PER_CHUNK)
+                .unwrap();
+        let view = vec![(me(&owner), 1_800_000_000)];
+        let presence = Presence::sign(&member, group, 1_800_000_000, view);
+        let settings = SignedSettings::sign(&owner, group, 1, Some(30 * crate::settings::DAY));
+
+        let mut out = auth_ops_messages(&state).unwrap();
+        out.push(encode(ShareMsg::Announce(announce)).unwrap());
+        for chunk in chunks {
+            out.push(encode(ShareMsg::KeyRotation(chunk)).unwrap());
+        }
+        out.push(encode(ShareMsg::Presence(presence)).unwrap());
+        out.push(encode(ShareMsg::Settings(settings)).unwrap());
+        out
+    }
+
+    /// Gossip bytes come from any node on the topic. Whatever they are,
+    /// `decode` returns: a message or `None`, never a panic and never an
+    /// allocation past the decode limit.
+    #[test]
+    fn mutated_messages_never_panic_the_decoder() {
+        let samples = sample_messages();
+        for bytes in &samples {
+            assert!(decode(bytes).is_some(), "a sample does not decode");
+        }
+        for seed in 1..=3000u64 {
+            let mut rng = Rng::new(seed);
+            let mut bytes = rng.pick(&samples).clone();
+            match rng.below(4) {
+                // Flip one bit.
+                0 => {
+                    let i = rng.below(bytes.len());
+                    let bit = rng.below(8);
+                    bytes[i] ^= 1u8 << bit;
+                }
+                // Overwrite a short run with noise.
+                1 => {
+                    let i = rng.below(bytes.len());
+                    let n = 1 + rng.below(8);
+                    let noise = rng.bytes(n);
+                    for (dst, src) in bytes[i..].iter_mut().zip(noise) {
+                        *dst = src;
+                    }
+                }
+                // Cut it short.
+                2 => {
+                    let keep = rng.below(bytes.len());
+                    bytes.truncate(keep);
+                }
+                // Noise behind a valid version byte.
+                _ => {
+                    let len = 1 + rng.below(200);
+                    bytes = rng.bytes(len);
+                    bytes[0] = WIRE_VERSION;
+                }
+            }
+            let _ = decode(&bytes);
+            let _ = foreign_version(&bytes);
+        }
+    }
 }

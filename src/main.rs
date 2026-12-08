@@ -20,6 +20,8 @@ mod settings;
 mod share;
 mod share_state;
 mod skew;
+#[cfg(test)]
+mod testrand;
 mod ticket;
 mod tombstone;
 mod topics;
