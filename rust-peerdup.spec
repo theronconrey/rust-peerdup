@@ -91,7 +91,7 @@ export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
 
 %files
 %license LICENSE LICENSE.dependencies cargo-vendor.txt
-%doc README.md CONTRIBUTING.md INTEGRATION_NOTES.md
+%doc README.md CONTRIBUTING.md INTEGRATION_NOTES.md HISTORY.md
 %{_bindir}/rust-peerdup
 %{_mandir}/man1/rust-peerdup.1*
 %{_userunitdir}/rust-peerdup.service
