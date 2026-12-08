@@ -5512,4 +5512,31 @@ mod tests {
         assert!(!auth_state.is_member(group, me_of(&r2)));
         assert!(auth_state.is_member(group, me_of(&r1)));
     }
+
+    /// Both sides of a concurrent pair run `lww_we_win` with the arguments
+    /// swapped. Exactly one of them must win, or both would keep their own
+    /// version (or both fetch the other's) and never converge.
+    #[test]
+    fn last_writer_wins_picks_exactly_one_side() {
+        use crate::testrand::Rng;
+        let base = Utc::now();
+        let hashes = ["aa".repeat(32), "bb".repeat(32), "cc".repeat(32)];
+        for seed in 1..=500u64 {
+            let mut rng = Rng::new(seed);
+            let ta = base + chrono::TimeDelta::seconds(rng.below(3) as i64);
+            let tb = base + chrono::TimeDelta::seconds(rng.below(3) as i64);
+            let ha = rng.pick(&hashes).clone();
+            let hb = rng.pick(&hashes).clone();
+
+            let a_wins = lww_we_win(ta, &ha, tb, &hb);
+            let b_wins = lww_we_win(tb, &hb, ta, &ha);
+            if ta == tb && ha == hb {
+                // The same version on both sides: nobody "wins".
+                assert!(!a_wins, "seed {seed}");
+                assert!(!b_wins, "seed {seed}");
+            } else {
+                assert!(a_wins != b_wins, "seed {seed}: a {a_wins}, b {b_wins}");
+            }
+        }
+    }
 }

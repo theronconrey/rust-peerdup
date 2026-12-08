@@ -1012,4 +1012,94 @@ mod tests {
         c.retain_paths(&["b".to_string()]);
         assert_eq!(c.reuse("a", "p1", 1), None);
     }
+
+    /// Manifest paths come from a peer. Any path `manifest_path_to_rel`
+    /// accepts is made of plain names only (nothing that climbs, restarts
+    /// at the root or stands for the current directory), never names
+    /// `.peerdup`, and is the path we would send for the same file.
+    #[test]
+    fn any_accepted_manifest_path_stays_inside_the_root() {
+        use crate::testrand::Rng;
+        const PARTS: &[&str] = &[
+            "a",
+            "b.txt",
+            "dir",
+            "..",
+            ".",
+            "",
+            ".peerdup",
+            ".peerdup2",
+            "x y",
+            "\u{e9}",
+            "\\",
+            "\0",
+            "/",
+            "c:",
+        ];
+        let mut accepted = 0;
+        for seed in 1..=5000u64 {
+            let mut rng = Rng::new(seed);
+            let parts = 1 + rng.below(5);
+            let mut path = String::new();
+            for i in 0..parts {
+                if i > 0 && rng.below(8) != 0 {
+                    path.push('/');
+                }
+                let part: &str = rng.pick(PARTS);
+                path.push_str(part);
+            }
+            let Ok(rel) = manifest_path_to_rel(&path) else {
+                continue;
+            };
+            accepted += 1;
+            assert!(!rel.as_os_str().is_empty(), "seed {seed}: {path:?}");
+            for c in rel.components() {
+                match c {
+                    Component::Normal(name) => assert!(
+                        name.to_str() != Some(PEERDUP_DIR_NAME),
+                        "seed {seed}: {path:?} names {PEERDUP_DIR_NAME}"
+                    ),
+                    other => panic!("seed {seed}: {path:?} has the component {other:?}"),
+                }
+            }
+            assert_eq!(rel_to_manifest_path(&rel).unwrap(), path, "seed {seed}");
+        }
+        assert!(
+            accepted > 100,
+            "only {accepted} generated paths were accepted"
+        );
+    }
+
+    /// A receiver sorts a manifest's files before hashing them
+    /// (`Transfer::fetch`), so the order a peer lists them in can't change
+    /// the version hash.
+    #[test]
+    fn the_version_hash_does_not_depend_on_manifest_order() {
+        use crate::testrand::Rng;
+        let names = ["a.txt", "b.txt", "dir/c", "dir/d", "dir/sub/e", "z"];
+        for seed in 1..=200u64 {
+            let mut rng = Rng::new(seed);
+            let mut entries = Vec::new();
+            for name in names {
+                if rng.below(3) != 0 {
+                    entries.push(entry(name));
+                }
+            }
+            let mut in_order = validate_manifest(&entries).unwrap();
+            in_order.sort();
+
+            // Fisher-Yates.
+            for i in (1..entries.len()).rev() {
+                let j = rng.below(i + 1);
+                entries.swap(i, j);
+            }
+            let mut shuffled = validate_manifest(&entries).unwrap();
+            shuffled.sort();
+            assert_eq!(
+                version_hash_of(&shuffled),
+                version_hash_of(&in_order),
+                "seed {seed}"
+            );
+        }
+    }
 }
