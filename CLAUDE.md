@@ -76,10 +76,17 @@ every edit re-sends the whole share.
 
 `.peerdup` is peerdup's own name at any depth: `collect_files` and the
 notify watcher skip it, and manifest paths containing it (or `..`, or
-absolute ones) are refused. Fetched files are staged as
-`*.peerdup-tmp` beside their destination and renamed in only after every
-check passes; the walk skips those too. If you add another filesystem walk
+absolute ones) are refused. Fetched files are staged under
+`<root>/.peerdup/staging/<random>/` and renamed in only after every
+check passes. The walk and the watcher also skip names ending in
+`.peerdup-tmp` (how versions before that staged, beside the destination),
+and a manifest may not use such a name. If you add another filesystem walk
 or watcher, apply the same filters.
+
+A path may change kind between versions (a file becomes a folder of the
+same name, or the reverse). `daemon::clear_the_way` moves what is in the
+way before the commit, keeping anything of ours as a conflict copy; don't
+create folders in the share root while staging, or that stops working.
 
 ### Vector clocks need a stable peer identity
 The daemon's identity (`<data_dir>/identity.key`, an Ed25519 private key)
