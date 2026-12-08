@@ -182,6 +182,24 @@ if find "$ROOT_A" "$ROOT_B" -name '*.peerdup-tmp' | grep -q .; then
 fi
 ok "no staging files left behind"
 
+info "Resetting the share's clocks"
+# A is the Owner. Its daemon runs without D-Bus here, so the reset is made
+# with the daemon stopped and taken up when it starts.
+kill -TERM "$PID_A"; wait "$PID_A" 2>/dev/null || true; PID_A=""
+"$BIN" --data-dir "$DATA_A" share-reset-clocks "$SHARE_ID" >/dev/null
+"$BIN" --data-dir "$DATA_A" serve --no-dbus >>"$LOG_A" 2>&1 & PID_A=$!
+wait_for "B takes up the new clock generation" grep -q "clocks were reset by an Owner" "$LOG_B"
+wait_for "A and B, with the same files, merge their new clocks" \
+    grep -q "has the same files as this node" "$LOG_A" "$LOG_B"
+echo "after the reset" > "$ROOT_A/after-reset.txt"
+wait_for "an edit made after the reset reaches B" grep -qx "after the reset" "$ROOT_B/after-reset.txt"
+echo "and back" > "$ROOT_B/after-reset-b.txt"
+wait_for "and one made on B reaches A" grep -qx "and back" "$ROOT_A/after-reset-b.txt"
+wait_for "trees agree after the reset" same_tree
+[ "$(copies_in "$ROOT_A")" -eq 1 ] && [ "$(copies_in "$ROOT_B")" -eq 1 ] \
+    || fail "the reset made conflict copies of files that were the same"
+ok "no conflict copies from the reset"
+
 for p in $PID_A $PID_B; do
     kill -0 "$p" 2>/dev/null || fail "a daemon exited early"
 done

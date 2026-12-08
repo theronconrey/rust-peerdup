@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-//! Gossip wire format v6.
+//! Gossip wire format v7.
 //!
 //! Every message on a share's gossip topics is
-//! `bincode((v = 6, nonce, ShareMsg))` with `bincode::config::standard()`
+//! `bincode((v = 7, nonce, ShareMsg))` with `bincode::config::standard()`
 //! and a decode limit of `MAX_GOSSIP_MESSAGE`. Before v4 the envelope was
 //! JSON, which wrote each bincode-encoded auth op as an array of numbers
 //! (about 700 bytes an op), and p2panda-net 0.8.1 refuses to publish
@@ -19,9 +19,9 @@
 //! - key rotations are split into separately signed chunks
 //!   (`rotation::build_signed_rotation`).
 //!
-//! The first byte is the version, so a v6 peer drops anything else
+//! The first byte is the version, so a v7 peer drops anything else
 //! (including the old JSON, which starts with `{`), and an older peer drops
-//! v6. v5 added `Presence` and `Settings` (the idle timeout); since v5 a
+//! v7. v5 added `Presence` and `Settings` (the idle timeout); since v5 a
 //! daemon reports a message in another version once per share run
 //! (`foreign_version`), instead of dropping it silently as v4 did, since
 //! peers on different versions can't sync at all (INTEGRATION_NOTES.md,
@@ -29,9 +29,14 @@
 //! rotations to per-epoch content topics (`topics.rs`), so a v5 node would
 //! hear only the lobby; the version bump makes that a clear error on both
 //! sides instead of a silent stall (INTEGRATION_NOTES.md, "Epoch topics").
+//! v7 added `ClockReset` and the generation entry in announced clocks
+//! (`clockgen.rs`): a v6 node would refuse every clock that carries one as
+//! "not a peer id" and ignore the reset that explains it (INTEGRATION_NOTES.md,
+//! "Clock generations").
 
 use crate::announce::Announce;
 use crate::auth::{AuthState, SignedOp};
+use crate::clockgen::ClockReset;
 use crate::lastseen::Presence;
 use crate::rotation::SignedRotation;
 use crate::settings::SignedSettings;
@@ -39,7 +44,7 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Version byte at the start of every message.
-pub const WIRE_VERSION: u8 = 6;
+pub const WIRE_VERSION: u8 = 7;
 
 /// The gossip layer's maximum message size, set on `GossipConfig`. All
 /// peers must agree on it: a peer with a smaller limit can't receive
@@ -64,6 +69,9 @@ pub enum ShareMsg {
     Presence(Presence),
     /// The share's settings record, signed by an Owner (v5, `settings.rs`).
     Settings(SignedSettings),
+    /// The share's clocks start again in a new generation, signed by an
+    /// Owner (v7, `clockgen.rs`).
+    ClockReset(ClockReset),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -96,7 +104,7 @@ pub fn encode(msg: ShareMsg) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// `None` for anything that isn't a well-formed v6 message.
+/// `None` for anything that isn't a well-formed v7 message.
 pub fn decode(bytes: &[u8]) -> Option<ShareMsg> {
     if bytes.len() > MAX_GOSSIP_MESSAGE || bytes.first() != Some(&WIRE_VERSION) {
         return None;
@@ -105,9 +113,9 @@ pub fn decode(bytes: &[u8]) -> Option<ShareMsg> {
     (env.v == WIRE_VERSION).then_some(env.msg)
 }
 
-/// The version a message that isn't v6 is in, so a peer on another
+/// The version a message that isn't v7 is in, so a peer on another
 /// version can be reported: its first byte, or 3 for the JSON envelope
-/// from before v4. `None` for a v6 message (well-formed or not) and for an
+/// from before v4. `None` for a v7 message (well-formed or not) and for an
 /// empty one.
 pub fn foreign_version(bytes: &[u8]) -> Option<u8> {
     match bytes.first() {
@@ -264,7 +272,7 @@ mod tests {
         let mut bytes = encode(ShareMsg::Announce(ann)).unwrap();
         assert!(matches!(decode(&bytes), Some(ShareMsg::Announce(_))));
         assert_eq!(foreign_version(&bytes), None);
-        for old in [3u8, 4, 5] {
+        for old in [3u8, 4, 5, 6] {
             bytes[0] = old;
             assert!(decode(&bytes).is_none());
             assert_eq!(foreign_version(&bytes), Some(old));
@@ -300,6 +308,12 @@ mod tests {
         match decode(&bytes) {
             Some(ShareMsg::Settings(back)) => assert_eq!(back, s),
             other => panic!("expected settings, got {other:?}"),
+        }
+        let r = ClockReset::sign(&sender, group, 2);
+        let bytes = encode(ShareMsg::ClockReset(r.clone())).unwrap();
+        match decode(&bytes) {
+            Some(ShareMsg::ClockReset(back)) => assert_eq!(back, r),
+            other => panic!("expected a clock reset, got {other:?}"),
         }
     }
 
