@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+#
+# Names tests/check-notes.sh can't find in the tree but that are right
+# where the notes use them (another crate's constant, an environment
+# variable only a dependency reads). One name per line, exactly as it is
+# written between the backticks, with a comment saying why it is here.
+# Keep this short: a name that is gone belongs in HISTORY.md, not here.

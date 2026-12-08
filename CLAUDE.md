@@ -44,10 +44,12 @@ See [`README.md`](README.md) for the user-facing rationale.
 
 1. **[`INTEGRATION_NOTES.md`](INTEGRATION_NOTES.md)** — the source of truth
    for non-obvious crate behavior (the iroh-blobs transfer design, the
-   wire-only encryption threat model, p2panda's auth CRDT, etc.). Its
-   librqbit sections are history: transfer moved to iroh-blobs. The
+   wire-only encryption threat model, p2panda's auth CRDT, etc.). The
    "Things that look wrong but aren't" section catches design choices that
-   commonly get "fixed" by readers unfamiliar with the constraints.
+   commonly get "fixed" by readers unfamiliar with the constraints. It
+   describes the code as it is now; notes about code that is gone (the
+   librqbit transport, for one) are in [`HISTORY.md`](HISTORY.md), which
+   you don't need to read.
 2. **[`ROADMAP.md`](ROADMAP.md)** — phase plan. The phases are in strict
    dependency order; skipping ahead generally doesn't work.
 3. **[`README.md`](README.md)** — current phase status table, build/run
@@ -109,8 +111,9 @@ trigger so a `Remove` op also produces a fresh epoch.
 ### Revocation triggers a key rotation (Phase 5d)
 `share-revoke` does three things atomically on disk: (1) appends the
 `Remove` op to `auth.log`, (2) appends a fresh 32-byte epoch key to
-`keys.bin`, and (3) writes one signed sealed-box envelope per remaining
-member to `<data_dir>/shares/<id>/pending_rotations/<epoch>.bin`. Since
+`keys.bin`, and (3) writes the signed rotation, one sealed-box envelope
+per remaining member in chunks of `rotation::ENVELOPES_PER_CHUNK`, to
+`<data_dir>/shares/<id>/pending_rotations/<epoch>-<n>.bin`. Since
 Phase 7 the running daemon's revoke handler also pushes the rotation
 into the in-memory `pending_rotations` vector so the next 10-second
 announce tick broadcasts it without a daemon restart. Receivers verify
@@ -151,7 +154,9 @@ go directly off `runtime.data_dir` from disk.
 ```bash
 cargo build              # debug
 cargo build --release    # optimised
-cargo test               # unit tests (~10 currently, in clock/crypto/ticket)
+cargo test               # unit tests, next to the code they test
+cargo test -- --list     # what there is (don't write a count in a doc)
+tests/check-notes.sh     # the notes name nothing that is gone (CI runs it)
 cargo check              # quick type-check without codegen
 ```
 
@@ -202,12 +207,28 @@ package name `rust-peerdup` becomes module `rust_peerdup`).
 
 ## Commit style
 
-Default to one focused commit per coherent change. The existing commit
-log will set the convention as it grows.
+One focused commit per coherent change. The subject is `area: what
+changed`, lower case, where the area is the module or part touched
+(`idle:`, `rotation:`, `tests:`, `docs:`); `git log --oneline` has
+examples. Sign-off and attribution are under "Fedora rules" above.
 
-## Known limitations not yet in INTEGRATION_NOTES
+## Keeping the notes true
 
 If you discover a non-obvious crate behavior or a load-bearing design
 choice while making changes, **add it to INTEGRATION_NOTES.md** rather
 than only fixing the immediate problem. The notes file is the artifact
 that compounds across sessions.
+
+It only compounds if it stays true, so the other half is a requirement
+too (CONTRIBUTING.md, section 7):
+
+- A change that removes or replaces code moves the notes about that code
+  to `HISTORY.md`, or rewrites them, **in the same pull request**. That
+  includes this file.
+- Don't write numbers that change with the code (test counts, line
+  numbers of our own files, "currently N"). Give the command that prints
+  them.
+- `tests/check-notes.sh` must pass. If it flags a name that is right
+  (another crate's constant, say), add the name to
+  `tests/notes-allow.txt` with a comment; don't reword the note to hide
+  it from the check.
