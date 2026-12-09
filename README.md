@@ -246,7 +246,7 @@ src/
 ├── main.rs           CLI: parsing, dispatch
 ├── daemon/           The running daemon; everything in it is reached as daemon::name
 │   ├── mod.rs        DaemonRuntime, serve, start and stop, one task per share
-│   ├── sync.rs       The per-share sync_loop
+│   ├── sync.rs       The per-share loop: its state (ShareLoop), one method per event
 │   ├── versions.rs   A share's version state; judging a remote version
 │   ├── fetch.rs      Fetching a version and committing it into the share root
 │   ├── gossip.rs     Reading a share's topics, publishing to them
