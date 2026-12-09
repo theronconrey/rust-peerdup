@@ -805,7 +805,7 @@ Rotations may arrive out of order (rare in practice; possible if two
 managers rotate concurrently or a rotator broadcasts faster than gossip
 propagates a previous one). Receivers maintain a per-share in-memory
 `rotation_buffer: Vec<SignedRotation>` capped at 64 entries
-(`ROTATION_BUFFER_CAP` in `daemon.rs`); arrivals whose `epoch >
+(`daemon::ROTATION_BUFFER_CAP`); arrivals whose `epoch >
 current_epoch + 1` get queued and re-tried in epoch order each time a
 new rotation slots in. Cap-overflow drops the oldest. The buffer is
 ephemeral (in-memory only); a daemon restart re-loads it from disk

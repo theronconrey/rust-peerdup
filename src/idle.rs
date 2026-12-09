@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Removing idle members: who is idle, and when an Owner's daemon may
-//! remove them. Pure functions; the share loop (`daemon.rs`) supplies the
+//! remove them. Pure functions; the share loop (`daemon/sync.rs`) supplies the
 //! last-seen times (`lastseen.rs`) and the timeout (`settings.rs`).
 //!
 //! Rules (INTEGRATION_NOTES.md, "Idle members"):

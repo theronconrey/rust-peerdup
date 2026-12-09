@@ -1,0 +1,1072 @@
+// SPDX-License-Identifier: MIT
+//! The per-share sync loop.
+
+use super::*;
+
+/// The share loop's state for the idle timeout: the settings record, the
+/// last-seen times and the clock samples.
+pub(super) struct IdleState {
+    pub(super) settings: Option<SignedSettings>,
+    pub(super) seen: LastSeen,
+    pub(super) clock: ClockSamples,
+    /// When the share loop started, on the monotonic clock the samples use.
+    pub(super) started: tokio::time::Instant,
+}
+
+impl IdleState {
+    pub(super) fn timeout(&self) -> Option<u64> {
+        self.settings.as_ref().and_then(|s| s.idle_timeout_secs)
+    }
+
+    /// This node's clock by the fresh samples of the other current members.
+    pub(super) fn clock_estimate(
+        &self,
+        auth_state: &AuthState,
+        group_id: MemberId,
+        me: MemberId,
+    ) -> Estimate {
+        let mut others = member_ids(auth_state, group_id);
+        others.retain(|m| *m != me);
+        self.clock
+            .estimate(&others, skew::wall_now(), self.started.elapsed())
+    }
+}
+
+/// Bidirectional sync. Both peers run this for the same share.
+///
+/// 3.3: vector clocks decide which announces dominate. Sequential edits in
+/// either direction converge. Concurrent edits (each peer ahead on a
+/// different counter) are detected and logged but not resolved — that's 3.4.
+/// File deletions don't propagate yet — also 3.4.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn sync_loop(
+    config: ShareConfig,
+    transfer: Arc<Transfer>,
+    gossip: Gossip,
+    address_book: AddressBook,
+    access: Arc<Access>,
+    shares: SharesMap,
+    topic: Topic,
+    data_dir: PathBuf,
+    peer_id_hex: String,
+    identity: SigningKey,
+    key: Arc<RwLock<KeyRing>>,
+    mut auth_state: AuthState,
+    mut pending_rotations: Vec<SignedRotation>,
+    mut cmd_rx: mpsc::Receiver<ShareCommand>,
+) -> Result<()> {
+    let root = config.root_path.clone();
+    tokio::fs::create_dir_all(&root)
+        .await
+        .with_context(|| format!("create_dir_all {root:?}"))?;
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("canonicalize {root:?}"))?;
+
+    let group_id = auth::group_id_for(&config.id);
+    let mut rotation_buffer: Vec<SignedRotation> = Vec::new();
+
+    // We left, but the tombstone wasn't written (a leave stopped half-way):
+    // finish it.
+    let me_now = MemberId(*identity.verifying_key().as_bytes());
+    if auth_state.has_left(group_id, me_now) {
+        let notices = access.removal_notices();
+        leave_share(&data_dir, &config, &identity, &mut auth_state)?;
+        access.drop_blobs(&config.id);
+        let (tomb, ops) = tombstone::load(&data_dir, &config.id)?;
+        access.set_members(&config.id, tomb.member_ids(), &[]).await;
+        seed_tombstone_addresses(&address_book, &tomb).await;
+        return tombstone_loop(
+            &tomb,
+            &ops,
+            &gossip,
+            None,
+            None,
+            &access,
+            &shares,
+            &data_dir,
+            &mut cmd_rx,
+            notices,
+        )
+        .await;
+    }
+
+    seed_address_book(
+        &address_book,
+        &data_dir,
+        &config.id,
+        topic,
+        &auth_state,
+        group_id,
+        &peer_id_hex,
+    )
+    .await;
+    access
+        .set_members(
+            &config.id,
+            member_ids(&auth_state, group_id),
+            &auth_state.departed(group_id),
+        )
+        .await;
+    // Two kinds of topic (`topics.rs`): the lobby, which anyone who ever
+    // held a ticket can name, carries only key rotations and the auth ops
+    // needed to check them; everything else goes on the current epoch's
+    // content topic. Every topic is read by a task into `heard_rx`.
+    let (heard_tx, mut heard_rx) = mpsc::channel::<HeardMsg>(256);
+    let lobby = gossip.stream(topic).await?;
+    let _lobby_reader = read_topic(lobby.subscribe(), Heard::Lobby, heard_tx.clone());
+    let mut content = {
+        let (epoch, k) = {
+            let ring = key.read().await;
+            (ring.current_epoch(), *ring.current_key())
+        };
+        join_content(
+            &gossip,
+            &address_book,
+            &data_dir,
+            &config,
+            &auth_state,
+            &peer_id_hex,
+            epoch,
+            &k,
+            &heard_tx,
+        )
+        .await?
+    };
+    // The previous epoch's content topic, read (never written) for a
+    // short drain window after a move.
+    let mut draining: Option<(ContentTopic, Drain)> = None;
+    let mut told_lobby = false;
+    let me = MemberId(*identity.verifying_key().as_bytes());
+    tracing::info!(share_id = %config.id, root = %root.display(), epoch = content.epoch, "sync started");
+
+    // The idle timeout (`idle.rs`): the share's settings, the last-seen
+    // times, how long this node was away, and when this run started.
+    let timing = settings::timing();
+    if timing.seconds_unit {
+        tracing::warn!(share_id = %config.id,
+            "PEERDUP_TEST_IDLE_UNIT=seconds: idle timeouts run on test timing (test builds only)");
+    }
+    #[cfg(feature = "idle-test-hooks")]
+    {
+        if let Some(shift) = skew::test_clock_offset() {
+            tracing::warn!(share_id = %config.id, shift,
+                "PEERDUP_TEST_CLOCK_OFFSET: the idle timeout reads a shifted clock (test builds only)");
+        }
+    }
+    let started = tokio::time::Instant::now();
+    let mut idle_state = IdleState {
+        settings: settings::load(&data_dir, &config.id).unwrap_or_else(|e| {
+            tracing::warn!(error = ?e, share_id = %config.id,
+                "could not load the share's settings; the idle timeout is off until an Owner's record arrives");
+            None
+        }),
+        seen: LastSeen::load(&data_dir, &config.id).unwrap_or_else(|e| {
+            tracing::warn!(error = ?e, share_id = %config.id,
+                "could not load the last-seen times; starting afresh");
+            LastSeen::default()
+        }),
+        clock: ClockSamples::default(),
+        started,
+    };
+    let started_at = skew::wall_now();
+    let away: Option<u64> = idle_state
+        .seen
+        .heartbeat()
+        .map(|h| u64::try_from(started_at.saturating_sub(h)).unwrap_or(0));
+    idle_state
+        .seen
+        .sync_members(&member_ids(&auth_state, group_id), started_at);
+    if let Some(t) = idle_state.timeout() {
+        tracing::info!(share_id = %config.id, idle_timeout = %settings::format_duration(t),
+            "members not seen for longer than the idle timeout are removed by an Owner");
+    }
+    let mut fresh_view = false;
+    let mut presence_due = started;
+    let mut save_due = started;
+    let mut idle_tick = tokio::time::interval(timing.check_every);
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut idle_hold: Option<idle::Hold> = None;
+    let mut told_other_wire = false;
+
+    let mut cache = BlobCache::load(&data_dir, &config.id);
+    // The required epoch (`epochs`) is recomputed from the auth state and
+    // the floor wherever it's used; both only change on this loop.
+    let mut epoch_floor = crypto::load_epoch_floor(&data_dir, &config.id);
+    let required_now =
+        |auth: &AuthState, floor: u64| epochs::required(auth.required_epoch(), floor);
+    let mut state = {
+        let k = key.read().await;
+        reconcile_on_start(
+            &config,
+            &transfer,
+            &root,
+            &data_dir,
+            &peer_id_hex,
+            &k,
+            required_now(&auth_state, epoch_floor),
+            &mut cache,
+        )
+        .await?
+    };
+    // The share's clock generation (`clockgen.rs`): the Owner-signed record
+    // that started it, and our clock brought into it. A record made while
+    // the daemon was stopped (`share-reset-clocks --data-dir`) takes
+    // effect here.
+    let mut clock_reset: Option<ClockReset> = clockgen::load(&data_dir, &config.id)
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = ?e, share_id = %config.id,
+                "could not load the share's clock reset record; staying in generation 0 until an Owner's record arrives");
+            None
+        });
+    if let Some(s) = state.as_mut() {
+        let clock_gen = clockgen::generation_of(clock_reset.as_ref());
+        if enter_generation(s, clock_gen, &peer_id_hex) {
+            tracing::info!(share_id = %config.id, generation = clock_gen,
+                "the share's clocks were reset by an Owner; started a new clock for this node's files");
+            if let Err(e) = persist(&data_dir, &config.id, s) {
+                tracing::warn!(error = ?e, "could not persist state");
+            }
+        }
+    }
+    if let Some(s) = &state {
+        publish_sync_announce(
+            &content.handle,
+            s,
+            &identity,
+            group_id,
+            &auth_state,
+            required_now(&auth_state, epoch_floor),
+        )
+        .await;
+    }
+
+    let (_watcher, watch_tx, mut watch_rx) =
+        spawn_fs_watcher(&root).with_context(|| format!("watching {root:?}"))?;
+    let mut announce_tick = tokio::time::interval(ANNOUNCE_INTERVAL);
+    announce_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    announce_tick.tick().await;
+
+    // Remote versions are fetched and staged off this loop, so a slow
+    // provider can't hold up IPC commands, auth ops, rotations or local
+    // changes. At most one fetch runs per share; the newest announce that
+    // arrives meanwhile waits in `next`. Dropping `fetch` aborts the task,
+    // and its staged files are removed.
+    let (fetch_tx, mut fetch_rx) = mpsc::channel::<FetchDone>(1);
+    const SETTLE: Duration = Duration::from_millis(500);
+    let mut change_due: Option<tokio::time::Instant> = None;
+    let mut fetch: Option<FetchTask> = None;
+    let mut next: Option<RemoteVersion> = None;
+    let mut generation: u64 = 0;
+    // A local change (or the first run's content) waits for the rotated
+    // key: set when `publish_current` held something back.
+    let mut held_back = state.is_none();
+    // The keyring epoch we last re-encrypted under (or tried to), so a
+    // republish is attempted once per epoch, not on every message.
+    let mut republished_at: u64 = state.as_ref().map_or(0, |s| s.epoch);
+    // Manifests refused for their key epochs, and the required epoch the
+    // memo was built under.
+    let mut refused: HashSet<String> = HashSet::new();
+    let mut refused_under = required_now(&auth_state, epoch_floor);
+    // Removals no key covers yet (a member left): since when, whether the
+    // wait was logged, and when to try again after a failed rotation.
+    let mut gap_since: Option<tokio::time::Instant> = None;
+    let mut told_wait = false;
+    let mut rotate_retry: Option<tokio::time::Instant> = None;
+
+    loop {
+        // The keyring has a new epoch (minted here, or a rotation that
+        // arrived): content moves to its topic now, and the previous one
+        // is only read until its drain window ends.
+        let (have_epoch, have_key) = {
+            let ring = key.read().await;
+            (ring.current_epoch(), *ring.current_key())
+        };
+        if have_epoch != content.epoch {
+            match join_content(
+                &gossip,
+                &address_book,
+                &data_dir,
+                &config,
+                &auth_state,
+                &peer_id_hex,
+                have_epoch,
+                &have_key,
+                &heard_tx,
+            )
+            .await
+            {
+                Ok(next) => {
+                    let old = std::mem::replace(&mut content, next);
+                    tracing::info!(share_id = %config.id, from = old.epoch, to = content.epoch,
+                        "moved the share's gossip to the new key's content topic; the old one drains");
+                    // A drain still running for an older epoch ends here.
+                    draining = Some((old, Drain::new(std::time::Instant::now())));
+                    publish_auth_ops(&content.handle, &auth_state, &config.id).await;
+                }
+                Err(e) => tracing::warn!(error = ?e, share_id = %config.id,
+                    "could not join the new key's content topic; retrying"),
+            }
+        }
+        if draining
+            .as_ref()
+            .is_some_and(|(_, d)| d.over(std::time::Instant::now()))
+        {
+            if let Some((old, _)) = draining.take() {
+                tracing::info!(share_id = %config.id, epoch = old.epoch,
+                    "left the previous key's content topic");
+            }
+        }
+        // A member left and no key covers it yet: an Owner mints one, the
+        // designated rotator at once, the others after a grace period
+        // (`auto_rotation`). A revocation's key is minted with its Remove.
+        {
+            let have = key.read().await.current_epoch();
+            let gap_age = if auth_state.required_epoch() > have {
+                gap_since
+                    .get_or_insert_with(tokio::time::Instant::now)
+                    .elapsed()
+            } else {
+                gap_since = None;
+                told_wait = false;
+                Duration::ZERO
+            };
+            let buffered = rotation_buffer.iter().any(|r| r.epoch > have);
+            let may_try = rotate_retry.is_none_or(|t| tokio::time::Instant::now() >= t);
+            match auto_rotation(&auth_state, group_id, me, have, buffered, gap_age) {
+                AutoRotate::Now if may_try => {
+                    match auto_rotate(
+                        &config,
+                        &data_dir,
+                        &identity,
+                        &key,
+                        &auth_state,
+                        &mut pending_rotations,
+                    )
+                    .await
+                    {
+                        Ok(epoch) => {
+                            rotate_retry = None;
+                            tracing::info!(share_id = %config.id, epoch,
+                                "a member left: rotated the share key and queued it for the remaining members");
+                        }
+                        Err(e) => {
+                            rotate_retry = Some(tokio::time::Instant::now() + ANNOUNCE_INTERVAL);
+                            tracing::warn!(error = ?e, share_id = %config.id,
+                                "a member left, but rotating the share key failed; retrying");
+                        }
+                    }
+                }
+                AutoRotate::Wait if !told_wait => {
+                    told_wait = true;
+                    tracing::info!(share_id = %config.id, have, grace_secs = LEAVE_ROTATE_GRACE.as_secs(),
+                        "a member left; waiting for the share's first Owner to send the next key \
+                         (this node mints it if it hasn't arrived after the grace period)");
+                }
+                _ => {}
+            }
+        }
+        // Whenever the keyring has advanced past the version we publish
+        // (a revocation or rotation here, or a rotated key installed from
+        // gossip), or a change waited for the key, publish now: the same
+        // version re-encrypted with the same clock, or a new one. Readers
+        // record their own changes but have nothing to re-announce.
+        let required = required_now(&auth_state, epoch_floor);
+        if required != refused_under {
+            refused.clear();
+            refused_under = required;
+        }
+        let have = key.read().await.current_epoch();
+        let stale = state.as_ref().is_some_and(|s| {
+            epochs::needs_republish(s.epoch, have, required)
+                && announce::may_publish(&auth_state, group_id, &identity)
+        });
+        if epochs::may_encrypt(have, required) && (held_back || (stale && have > republished_at)) {
+            held_back = false;
+            republished_at = have;
+            let outcome = {
+                let k = key.read().await;
+                publish_current(
+                    &config,
+                    &transfer,
+                    &root,
+                    &data_dir,
+                    &peer_id_hex,
+                    &k,
+                    required,
+                    state.as_ref(),
+                    &mut cache,
+                )
+                .await
+            };
+            if let Some(s) = handle_published(
+                outcome,
+                &config.id,
+                &content.handle,
+                &identity,
+                group_id,
+                &auth_state,
+                required,
+                &mut held_back,
+            )
+            .await
+            {
+                state = Some(s);
+            }
+        }
+
+        tokio::select! {
+            // Debounce: every event pushes the deadline back; the check runs
+            // once things have been quiet for SETTLE. Both arms are
+            // cancel-safe, so an event is never lost when another arm wins
+            // the select (the old `debounce()` future consumed the first
+            // event and dropped it whenever that happened).
+            Some(()) = watch_rx.recv() => {
+                change_due = Some(tokio::time::Instant::now() + SETTLE);
+            }
+            _ = sleep_until_due(change_due) => {
+                change_due = None;
+                tracing::debug!(share_id = %config.id, "filesystem changed; checking for a new version");
+                let outcome = {
+                    let k = key.read().await;
+                    publish_current(&config, &transfer, &root, &data_dir, &peer_id_hex, &k, required, state.as_ref(), &mut cache).await
+                };
+                if let Some(mut s) = handle_published(outcome, &config.id, &content.handle, &identity, group_id, &auth_state, required, &mut held_back).await {
+                    // A first version, made from nothing, starts in the
+                    // share's generation like any other.
+                    if enter_generation(&mut s, clockgen::generation_of(clock_reset.as_ref()), &peer_id_hex) {
+                        if let Err(e) = persist(&data_dir, &config.id, &s) {
+                            tracing::warn!(error = ?e, "could not persist state");
+                        }
+                    }
+                    state = Some(s);
+                }
+            }
+            _ = announce_tick.tick() => {
+                if let Some(s) = &state {
+                    publish_sync_announce(&content.handle, s, &identity, group_id, &auth_state, required).await;
+                }
+                publish_auth_ops(&content.handle, &auth_state, &config.id).await;
+                // On the lobby: our rotations, and the ops that make us an
+                // Owner, so a member that missed them can check our
+                // rotations and follow us to the new content topic.
+                if !pending_rotations.is_empty() {
+                    publish_ops(&lobby, &auth_state.owner_grant_past(group_id, me), &config.id, "lobby auth ops").await;
+                    publish_pending_rotations(&lobby, &pending_rotations, &config.id).await;
+                }
+                if let Some(s) = &idle_state.settings {
+                    publish_msg(&content.handle, ShareMsg::Settings(s.clone()), &config.id, "settings").await;
+                }
+                if let Some(r) = &clock_reset {
+                    publish_msg(&content.handle, ShareMsg::ClockReset(r.clone()), &config.id, "clock reset").await;
+                }
+                // Members with an open connection through the gate are online.
+                let now = skew::wall_now();
+                for m in access.connected() {
+                    if auth_state.is_member(group_id, m) {
+                        idle_state.seen.observe(m, now, now);
+                    }
+                }
+                let tick_at = tokio::time::Instant::now();
+                if tick_at >= presence_due {
+                    presence_due = tick_at + timing.presence_every;
+                    let p = Presence::sign(&identity, group_id, now, idle_state.seen.view(timing.view_granularity));
+                    publish_msg(&content.handle, ShareMsg::Presence(p), &config.id, "presence").await;
+                }
+                if tick_at >= save_due {
+                    save_due = tick_at + timing.save_every;
+                    if let Err(e) = idle_state.seen.save(&data_dir, &config.id, now) {
+                        tracing::warn!(error = ?e, share_id = %config.id, "could not save the last-seen times");
+                    }
+                }
+            }
+            _ = idle_tick.tick() => {
+                let now = skew::wall_now();
+                let have = key.read().await.current_epoch();
+                // A record whose author is no longer an Owner is refused by
+                // anyone who hasn't accepted it yet: the designated Owner
+                // signs the same value again.
+                if auth_state.designated_owner(group_id) == Some(me) {
+                    if let Some(again) = settings::resign_if_stale(idle_state.settings.as_ref(), &auth_state, group_id, &identity) {
+                        match settings::save(&data_dir, &config.id, &again) {
+                            Ok(()) => {
+                                tracing::info!(share_id = %config.id,
+                                    "signed the share's settings again: their author is no longer an Owner");
+                                idle_state.settings = Some(again);
+                            }
+                            Err(e) => tracing::warn!(error = ?e, share_id = %config.id, "could not save the share's settings"),
+                        }
+                    }
+                    if let Some(again) = clockgen::resign_if_stale(clock_reset.as_ref(), &auth_state, group_id, &identity) {
+                        match clockgen::save(&data_dir, &config.id, &again) {
+                            Ok(()) => {
+                                tracing::info!(share_id = %config.id, generation = again.generation,
+                                    "signed the share's clock reset again: its author is no longer an Owner");
+                                clock_reset = Some(again);
+                            }
+                            Err(e) => tracing::warn!(error = ?e, share_id = %config.id, "could not save the share's clock reset"),
+                        }
+                    }
+                }
+                idle_state.clock.retain_members(&member_ids(&auth_state, group_id));
+                let situation = idle::Situation {
+                    timeout: idle_state.timeout(),
+                    is_owner: auth_state.role_of(group_id, me) == Some(AuthRole::Owner),
+                    uptime: started.elapsed(),
+                    away,
+                    fresh_view,
+                    current_epoch: have,
+                    required_epoch: required,
+                    rotation_buffered: rotation_buffer.iter().any(|r| r.epoch > have),
+                    clock: idle_state.clock_estimate(&auth_state, group_id, me),
+                };
+                match idle::may_enforce(&situation, &timing) {
+                    Err(hold) => {
+                        // One line per share each time the reason changes;
+                        // the check runs again on the next tick.
+                        if idle_hold != Some(hold) {
+                            idle_hold = Some(hold);
+                            match hold {
+                                idle::Hold::ClockSkewed => tracing::warn!(
+                                    share_id = %config.id,
+                                    offset_secs = situation.clock.offset().unwrap_or(0),
+                                    tolerance_secs = skew::CLOCK_TOLERANCE_SECS,
+                                    "not removing idle members: by the other members' clocks this node's clock is {} theirs; fix the clock (is NTP running?)",
+                                    skew::describe_offset(situation.clock.offset().unwrap_or(0))),
+                                idle::Hold::ClockUnchecked => tracing::info!(
+                                    share_id = %config.id, clock = ?situation.clock,
+                                    "not removing idle members for now: too few members online to check this node's clock"),
+                                idle::Hold::BackFromAbsence | idle::Hold::KeyInFlight => tracing::info!(
+                                    share_id = %config.id, ?hold, "not removing idle members for now"),
+                                _ => tracing::debug!(share_id = %config.id, ?hold, "not removing idle members"),
+                            }
+                        }
+                    }
+                    Ok(idle::Enforce { timeout, offset }) => {
+                        idle_hold = None;
+                        let due = idle_due(&auth_state, group_id, me, &idle_state.seen, timeout, now, offset, &timing);
+                        if !due.is_empty() {
+                            let targets: Vec<MemberId> = due.iter().map(|d| d.member).collect();
+                            match remove_members_live(&config, &data_dir, &identity, &key, &mut auth_state, &mut pending_rotations, &targets, epoch_floor).await {
+                                Ok(epoch) => {
+                                    for d in &due {
+                                        tracing::info!(share_id = %config.id, member = %d.member.to_hex(),
+                                            last_seen = %lastseen::describe_time(d.last_seen),
+                                            idle_timeout = %settings::format_duration(timeout),
+                                            "removed an idle member");
+                                    }
+                                    tracing::info!(share_id = %config.id, removed = due.len(), epoch,
+                                        "rotated the share key once for the idle members removed");
+                                }
+                                Err(e) => tracing::warn!(error = ?e, share_id = %config.id, "removing idle members failed"),
+                            }
+                            access.set_members(&config.id, member_ids(&auth_state, group_id), &auth_state.departed(group_id)).await;
+                            idle_state.seen.sync_members(&member_ids(&auth_state, group_id), now);
+                        }
+                    }
+                }
+            }
+            Some(cmd) = cmd_rx.recv() => {
+                let next = handle_share_command(
+                    cmd,
+                    &access,
+                    &config,
+                    &data_dir,
+                    &identity,
+                    &key,
+                    &mut auth_state,
+                    &mut pending_rotations,
+                    epoch_floor,
+                    &mut idle_state,
+                ).await;
+                match next {
+                    AfterCommand::Continue => {
+                        // `share-reset-clocks` saved a new record: take it up.
+                        match clockgen::load(&data_dir, &config.id) {
+                            Ok(Some(r)) if r.generation > clockgen::generation_of(clock_reset.as_ref()) => {
+                                let clock_gen = r.generation;
+                                clock_reset = Some(r);
+                                // Whatever is being fetched is from the old generation.
+                                fetch = None;
+                                if let Some(s) = state.as_mut() {
+                                    if enter_generation(s, clock_gen, &peer_id_hex) {
+                                        if let Err(e) = persist(&data_dir, &config.id, s) {
+                                            tracing::warn!(error = ?e, "could not persist state");
+                                        }
+                                    }
+                                }
+                                tracing::info!(share_id = %config.id, generation = clock_gen,
+                                    "reset the share's clocks; telling the members");
+                            }
+                            Ok(_) => {}
+                            Err(e) => tracing::warn!(error = ?e, share_id = %config.id,
+                                "could not read the share's clock reset record"),
+                        }
+                    }
+                    AfterCommand::Exit => {
+                        access.remove_share(&config.id).await;
+                        return Ok(());
+                    }
+                    AfterCommand::Leave(notices) => {
+                        // Nothing is fetched, published or applied from here
+                        // on; the share's state is gone, the tombstone stays.
+                        drop(fetch.take());
+                        access.drop_blobs(&config.id);
+                        let (tomb, ops) = tombstone::load(&data_dir, &config.id)?;
+                        // Keep the topics we are on (no leave and re-join);
+                        // the readers stop, the tombstone reads them itself.
+                        let ContentTopic { handle: content_handle, _reader: content_reader, .. } = content;
+                        drop((content_reader, _lobby_reader, draining));
+                        let content_handle = (tomb.content_topic.map(|t| Topic::from(t.0))
+                            == Some(content_handle.topic()))
+                            .then_some(content_handle);
+                        return tombstone_loop(
+                            &tomb,
+                            &ops,
+                            &gossip,
+                            Some(lobby),
+                            content_handle,
+                            &access,
+                            &shares,
+                            &data_dir,
+                            &mut cmd_rx,
+                            notices,
+                        )
+                        .await;
+                    }
+                }
+                // An invite or a revocation may have changed who's in.
+                access.set_members(&config.id, member_ids(&auth_state, group_id), &auth_state.departed(group_id)).await;
+                idle_state.seen.sync_members(&member_ids(&auth_state, group_id), skew::wall_now());
+            }
+            Some((heard, item)) = heard_rx.recv() => {
+                let Some(payload) = item else {
+                    // The lobby or the current content topic closed: the
+                    // gossip layer is going away. An old topic's reader
+                    // ending is expected.
+                    if heard == Heard::Lobby || heard == (Heard::Content { epoch: content.epoch }) {
+                        break Ok(());
+                    }
+                    continue;
+                };
+                let Some(msg) = wire::decode(&payload) else {
+                    match wire::foreign_version(&payload) {
+                        Some(theirs) if !told_other_wire => {
+                            told_other_wire = true;
+                            tracing::warn!(share_id = %config.id, theirs, ours = wire::WIRE_VERSION,
+                                "a member runs a rust-peerdup with another gossip wire format and can't sync \
+                                 with this node; every member must run the same version");
+                        }
+                        _ => tracing::debug!(share_id = %config.id, len = payload.len(), "ignoring a message that isn't wire v6"),
+                    }
+                    continue;
+                };
+                #[cfg(feature = "topic-test-hooks")]
+                tracing::info!(share_id = %config.id, topic = %heard, kind = topics::kind(&msg),
+                    "test hook: gossip message received");
+                // The lobby carries only rotations and auth ops; anything
+                // else there is from a node that doesn't follow the format.
+                if heard == Heard::Lobby && !topics::lobby_accepts(&msg) {
+                    if !told_lobby {
+                        told_lobby = true;
+                        tracing::warn!(share_id = %config.id, kind = topics::kind(&msg),
+                            "ignored a message on the share's lobby topic, which carries only key \
+                             rotations and auth ops (a member on another rust-peerdup version?)");
+                    }
+                    continue;
+                }
+                if heard == (Heard::Content { epoch: content.epoch }) {
+                    if let Some((_, d)) = draining.as_mut() {
+                        d.saw_new_topic(std::time::Instant::now());
+                    }
+                }
+                let ann = match msg {
+                    ShareMsg::Announce(ann) => ann,
+                    ShareMsg::AuthOps { ops } => {
+                        let before = auth_state.ops().len();
+                        match apply_auth_ops(&mut auth_state, ops, &data_dir, &config.id) {
+                            Ok(0) => {}
+                            Ok(_) => {
+                                access.set_members(&config.id, member_ids(&auth_state, group_id), &auth_state.departed(group_id)).await;
+                                // Authoring an op is activity; counted when the
+                                // op is first applied here.
+                                let now = skew::wall_now();
+                                let authors: Vec<MemberId> = auth_state.ops()[before..].iter().map(|op| op.author).collect();
+                                idle_state.seen.sync_members(&member_ids(&auth_state, group_id), now);
+                                for a in authors {
+                                    if auth_state.is_member(group_id, a) {
+                                        idle_state.seen.observe(a, now, now);
+                                    }
+                                }
+                            }
+                            Err(e) => tracing::warn!(error = ?e, share_id = %config.id, "auth apply failed"),
+                        }
+                        continue;
+                    }
+                    ShareMsg::Presence(p) => {
+                        if p.sender == me {
+                            continue;
+                        }
+                        let now = skew::wall_now();
+                        // A member's signed send time is a clock sample
+                        // (`skew.rs`), even one too far ahead to count as
+                        // activity: that is how a slow clock here shows.
+                        let checked = p.verify_sender(&auth_state, group_id).map(|()| {
+                            idle_state.clock.record(p.sender, p.sent_at, idle_state.started.elapsed());
+                        }).and_then(|()| p.check_sent_at(now));
+                        match checked {
+                            Ok(()) => {
+                                p.apply(&mut idle_state.seen, &auth_state, group_id, now);
+                                fresh_view = true;
+                            }
+                            Err(e) => tracing::debug!(error = %e, share_id = %config.id,
+                                sender = %p.sender.to_hex(), "ignoring a presence message"),
+                        }
+                        continue;
+                    }
+                    ShareMsg::Settings(incoming) => {
+                        match settings::accept(idle_state.settings.as_ref(), &incoming, &auth_state, group_id) {
+                            Ok(true) => {
+                                if let Err(e) = settings::save(&data_dir, &config.id, &incoming) {
+                                    tracing::warn!(error = ?e, share_id = %config.id, "could not save the share's settings");
+                                }
+                                tracing::info!(share_id = %config.id, author = %incoming.author.to_hex(),
+                                    idle_timeout = %settings::describe(incoming.idle_timeout_secs),
+                                    "share settings changed");
+                                idle_state.settings = Some(incoming);
+                            }
+                            Ok(false) => {}
+                            Err(e) => tracing::debug!(error = %e, share_id = %config.id, "ignoring share settings"),
+                        }
+                        continue;
+                    }
+                    ShareMsg::ClockReset(incoming) => {
+                        match clockgen::accept(clock_reset.as_ref(), &incoming, &auth_state, group_id) {
+                            Ok(true) => {
+                                if let Err(e) = clockgen::save(&data_dir, &config.id, &incoming) {
+                                    tracing::warn!(error = ?e, share_id = %config.id, "could not save the share's clock reset");
+                                }
+                                let went_up = incoming.generation > clockgen::generation_of(clock_reset.as_ref());
+                                let clock_gen = incoming.generation;
+                                let author = incoming.author;
+                                clock_reset = Some(incoming);
+                                if went_up {
+                                    // Whatever is being fetched or waits is
+                                    // from the old generation.
+                                    fetch = None;
+                                    next = None;
+                                    if let Some(s) = state.as_mut() {
+                                        if enter_generation(s, clock_gen, &peer_id_hex) {
+                                            if let Err(e) = persist(&data_dir, &config.id, s) {
+                                                tracing::warn!(error = ?e, "could not persist state");
+                                            }
+                                        }
+                                    }
+                                    tracing::info!(share_id = %config.id, generation = clock_gen, author = %author.to_hex(),
+                                        "the share's clocks were reset by an Owner; started a new clock for this node's files");
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(e) => tracing::debug!(error = %e, share_id = %config.id, "ignoring a clock reset"),
+                        }
+                        continue;
+                    }
+                    ShareMsg::KeyRotation(rot) => {
+                        if let Err(e) = apply_key_rotation(
+                            rot,
+                            &auth_state,
+                            group_id,
+                            &identity,
+                            &key,
+                            &mut rotation_buffer,
+                            &data_dir,
+                            &config.id,
+                            &mut epoch_floor,
+                        ).await {
+                            tracing::warn!(error = ?e, share_id = %config.id, "key rotation handler failed");
+                        }
+                        continue;
+                    }
+                };
+
+                if ann.provider == peer_id_hex {
+                    continue; // our own, echoed back
+                }
+                if let Err(e) = ann.verify(&auth_state, group_id) {
+                    tracing::warn!(error = %e, share_id = %config.id, provider = %ann.provider, "ignoring announce");
+                    continue;
+                }
+                // A signed announce is activity, at the version's time.
+                if let Ok(signer) = MemberId::from_hex(&ann.provider) {
+                    let now = skew::wall_now();
+                    idle_state.seen.observe(signer, ann.timestamp.timestamp(), now);
+                }
+                // Clocks are only compared within one generation. An older
+                // one is from a member that hasn't heard of the reset yet
+                // (it gets the record on the next tick); a newer one we
+                // can't check until an Owner's record for it arrives.
+                let clock_gen = clockgen::generation_of(clock_reset.as_ref());
+                if ann.clock.generation() != clock_gen {
+                    tracing::debug!(share_id = %config.id, provider = %ann.provider,
+                        theirs = ann.clock.generation(), ours = clock_gen,
+                        "ignoring an announce from another clock generation");
+                    continue;
+                }
+                if refused.contains(&ann.manifest) {
+                    tracing::debug!(share_id = %config.id, manifest = %ann.manifest,
+                        "ignoring a re-announce of a version refused for its key epoch");
+                    continue;
+                }
+                let Announce {
+                    manifest,
+                    provider,
+                    version_hash: remote_vhash,
+                    clock: remote_clock,
+                    timestamp: remote_ts,
+                    ..
+                } = ann;
+
+                let remote = RemoteVersion {
+                    manifest,
+                    provider,
+                    version_hash: remote_vhash,
+                    clock: remote_clock,
+                    timestamp: remote_ts,
+                };
+                // A peer announcing our exact version has it: it becomes
+                // the base later concurrent edits are measured against.
+                if let Some(s) = state.as_mut() {
+                    if s.clock == remote.clock && s.version_hash == remote.version_hash && s.base != s.manifest {
+                        s.base = s.manifest.clone();
+                        if let Err(e) = persist(&data_dir, &config.id, s) {
+                            tracing::warn!(error = ?e, "could not persist state");
+                        }
+                    }
+                }
+                // The same files under a clock ours doesn't cover (after a
+                // reset every member is in that position): nothing to fetch.
+                if let Some(s) = state.as_mut() {
+                    if merge_same_files(s, &remote) {
+                        tracing::info!(share_id = %config.id, provider = %remote.provider, clock = ?s.clock.0,
+                            "a member has the same files as this node: merged its clock, nothing to fetch");
+                        if let Err(e) = persist(&data_dir, &config.id, s) {
+                            tracing::warn!(error = ?e, "could not persist state");
+                        }
+                        continue;
+                    }
+                }
+                match judge(&config.id, state.as_ref(), &remote) {
+                    Verdict::Ignore | Verdict::LocalWins => {}
+                    Verdict::Fetch { .. } if fetch.is_some() => {
+                        // One fetch per share at a time; keep the newest
+                        // version that isn't older than the one waiting.
+                        let older = next
+                            .as_ref()
+                            .is_some_and(|n| n.clock.compare(&remote.clock) == ClockOrdering::SelfDominates);
+                        if !older {
+                            tracing::debug!(share_id = %config.id, "a fetch is running; queued the announce");
+                            next = Some(remote);
+                        }
+                    }
+                    Verdict::Fetch { .. } => {
+                        fetch = Some(start_fetch(&mut generation, remote, &config.id, &transfer, &root, &key, required, &fetch_tx).await);
+                    }
+                }
+            }
+            Some(done) = fetch_rx.recv() => {
+                if fetch.as_ref().map(|f| f.generation) != Some(done.generation) {
+                    tracing::debug!(share_id = %config.id, "discarding the result of a superseded fetch");
+                    continue;
+                }
+                fetch = None;
+                let FetchDone { remote, result, .. } = done;
+                // Check the key epoch again against the required epoch as
+                // it is *now*: a revocation may have arrived mid-fetch.
+                let result = result.and_then(|staged| {
+                    transfer::check_version_epochs(staged.epoch, std::iter::empty::<u64>(), required)?;
+                    Ok(staged)
+                });
+                match result {
+                    Err(e) => match e.downcast_ref::<transfer::EpochRefused>() {
+                        Some(refusal) => {
+                            tracing::warn!(share_id = %config.id, provider = %remote.provider,
+                                manifest = %remote.manifest, version_hash = %remote.version_hash,
+                                "refused a remote version: {refusal}");
+                            if refused.len() >= REFUSED_MEMO_CAP {
+                                refused.clear();
+                            }
+                            refused.insert(remote.manifest.clone());
+                        }
+                        None => tracing::warn!(error = ?e, share_id = %config.id, "apply_remote failed"),
+                    },
+                    // The share may have moved on while the fetch ran (a
+                    // local edit, or a version applied in between), so
+                    // decide again before touching the root.
+                    Ok(staged) => match judge(&config.id, state.as_ref(), &remote) {
+                        Verdict::Ignore => {
+                            tracing::info!(share_id = %config.id, version_hash = %remote.version_hash,
+                                "fetched version is no longer newer; discarding");
+                        }
+                        Verdict::LocalWins => drop(staged),
+                        Verdict::Fetch { concurrent } => match commit_remote(&root, staged, &remote, state.as_ref(), &mut cache, concurrent, &peer_id_hex[..8]) {
+                            Ok((new_state, blobs, rescan)) => {
+                                // We serve it from now on (we announce it
+                                // below): its blobs become fetchable by
+                                // this share's members.
+                                access.record_version(&config.id, blobs);
+                                if rescan {
+                                    // Conflict copies or files kept from our
+                                    // side: publish them as a newer version.
+                                    let _ = watch_tx.send(());
+                                }
+                                tracing::info!(share_id = %config.id, version_hash = %new_state.version_hash,
+                                    epoch = new_state.epoch, "applied remote version");
+                                if let Err(e) = persist(&data_dir, &config.id, &new_state) {
+                                    tracing::warn!(error = ?e, "could not persist state");
+                                }
+                                if let Err(e) = cache.save(&data_dir, &config.id) {
+                                    tracing::warn!(error = ?e, "could not save blob cache");
+                                }
+                                publish_sync_announce(&content.handle, &new_state, &identity, group_id, &auth_state, required).await;
+                                state = Some(new_state);
+                            }
+                            Err(e) => tracing::warn!(error = ?e, share_id = %config.id, "apply_remote failed"),
+                        },
+                    },
+                }
+                let clock_gen = clockgen::generation_of(clock_reset.as_ref());
+                if let Some(queued) = next.take().filter(|q| q.clock.generation() == clock_gen) {
+                    match judge(&config.id, state.as_ref(), &queued) {
+                        Verdict::Fetch { .. } if refused.contains(&queued.manifest) => {}
+                        Verdict::Fetch { .. } => {
+                            fetch = Some(start_fetch(&mut generation, queued, &config.id, &transfer, &root, &key, required, &fetch_tx).await);
+                        }
+                        Verdict::Ignore | Verdict::LocalWins => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Log and announce what `publish_current` did, and return the new state
+/// if there is one. A held-back change sets `held_back`, so the loop
+/// publishes it once the rotated key arrives.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_published(
+    outcome: Result<Published>,
+    share_id: &str,
+    topic_handle: &GossipHandle,
+    identity: &SigningKey,
+    group_id: MemberId,
+    auth_state: &AuthState,
+    required: u64,
+    held_back: &mut bool,
+) -> Option<ShareState> {
+    let new_state = match outcome {
+        Ok(Published::Unchanged) => return None,
+        Ok(Published::Held { have, required }) => {
+            *held_back = true;
+            tracing::info!(
+                share_id,
+                have,
+                required,
+                "local change waits for the share's next key (a member left or was revoked); \
+                 it is published once the key arrives"
+            );
+            return None;
+        }
+        Ok(Published::New(s)) => {
+            tracing::info!(
+                share_id,
+                version_hash = %s.version_hash,
+                clock = ?s.clock.0,
+                epoch = s.epoch,
+                "local change detected"
+            );
+            if !announce::may_publish(auth_state, group_id, identity) {
+                tracing::warn!(
+                    share_id,
+                    "you are a Reader of this share; local changes are not shared"
+                );
+            }
+            s
+        }
+        Ok(Published::Republished(s)) => {
+            tracing::info!(
+                share_id,
+                version_hash = %s.version_hash,
+                manifest = %s.manifest_hash,
+                "republished under epoch {}",
+                s.epoch
+            );
+            s
+        }
+        Err(e) => {
+            tracing::warn!(error = ?e, share_id, "publishing the current version failed");
+            return None;
+        }
+    };
+    publish_sync_announce(
+        topic_handle,
+        &new_state,
+        identity,
+        group_id,
+        auth_state,
+        required,
+    )
+    .await;
+    Some(new_state)
+}
+
+/// Watch the share root recursively. Returns the watcher (which must be kept
+/// alive for events to flow) and an unbounded receiver of "something changed"
+/// notifications. We don't care about event details — any change just means
+/// "recompute the version hash."
+/// The sender is handed back too, so the share loop can ask for a re-check
+/// itself (after an apply that kept local files).
+pub(super) fn spawn_fs_watcher(
+    root: &Path,
+) -> Result<(
+    notify::RecommendedWatcher,
+    UnboundedSender<()>,
+    UnboundedReceiver<()>,
+)> {
+    use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let tx_loop = tx.clone();
+    let mut watcher: RecommendedWatcher =
+        notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
+            Ok(ev) => {
+                // Skip events fully inside the shadow dir — those are our
+                // own writes; reacting would make us recompute and re-encrypt
+                // forever.
+                // Staged downloads are in there too (`.peerdup/staging`);
+                // their rename into place still counts, since it names the
+                // destination as well. `*.peerdup-tmp` is how older
+                // versions staged, beside the destination.
+                let all_in_shadow = !ev.paths.is_empty()
+                    && ev.paths.iter().all(|p| {
+                        p.components().any(|c| c.as_os_str() == PEERDUP_DIR_NAME)
+                            || p.to_string_lossy().ends_with(OLD_STAGING_SUFFIX)
+                    });
+                if !all_in_shadow {
+                    let _ = tx.send(());
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "filesystem watch error"),
+        })
+        .context("creating notify watcher")?;
+    watcher
+        .watch(root, RecursiveMode::Recursive)
+        .with_context(|| format!("watching {root:?}"))?;
+    Ok((watcher, tx_loop, rx))
+}
+
+/// Resolves at `due`, or never if there is no change waiting.
+pub(super) async fn sleep_until_due(due: Option<tokio::time::Instant>) {
+    match due {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
