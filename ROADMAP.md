@@ -10,6 +10,49 @@ guesses, not commitments. Add 50% if part-time, double for "with surprises."
 
 ---
 
+## Scope: members are trusted (decided Dec 8, 2026)
+
+A share is for your own machines and people you trust. A member is assumed
+honest for as long as it is a member; it stops being trusted when it is
+revoked or leaves. Everyone else is never trusted: the network, relays,
+and anyone who doesn't hold an invite.
+
+What follows from that:
+
+- **Stays in scope:** contents and names encrypted end to end; only
+  members connect and fetch; a revoked or departed member can read nothing
+  written after it went (key rotation); signed membership ops, so nobody
+  outside the share can change who is in it.
+- **Out of scope:** defending the share against a member who is still in
+  it. A Writer that announces nonsense, lies about what it saw, or floods
+  the share is dealt with by revoking it, not by protocol. No new work
+  goes into that.
+- **Candidates to take out**, each a decision of its own, none made yet:
+  the idle-member timeout with its last-seen views and clock check
+  (`idle.rs`, `lastseen.rs`, `skew.rs`); how much of the clock-generation
+  machinery to keep now that it is a recovery tool and not a defense;
+  code that only reads formats from before the first release (old ticket
+  and wire versions, name-derived topics, `.peerdup-tmp` staging names),
+  since nobody has installed one.
+
+The original [`peerdup`](https://github.com/theronconrey/peerdup) is the
+measure of what a user should get: install, name a share, add a machine,
+see that it syncs. This repo has the protocol and little of that. Until
+the list below is done, it comes before anything else in the membership
+or key protocol:
+
+- shares addressed by name in the CLI, not by id;
+- `status` and `watch` (needs the D-Bus signals of Phase 7);
+- pause and resume a share;
+- the two-machine quick start in the README down to a handful of commands;
+- then the UI of Phase 8.
+
+The phases below are unchanged and still describe the order things depend
+on; where one asks for more defense against members than this section
+does, this section wins.
+
+---
+
 ## Status snapshot
 
 | Phase | State | Estimate |

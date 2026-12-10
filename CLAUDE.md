@@ -40,6 +40,15 @@ It is a parallel implementation to the Python `peerdup` repo — both follow
 the same [`ROADMAP.md`](ROADMAP.md) but make different technology choices.
 See [`README.md`](README.md) for the user-facing rationale.
 
+## Scope: members are trusted
+
+Decided Dec 8, 2026 (ROADMAP.md, "Scope"; `SECURITY.md`, "Who is
+trusted"). A share's members are trusted until they are revoked or leave;
+outsiders, relays and former members never are. Don't add protocol to
+defend a share against a member who is still in it, and don't remove the
+defenses that exist without the owner deciding it. What comes first now is
+what a user sees: shares by name, `status`, `watch`, a short quick start.
+
 ## Where to read first
 
 1. **[`INTEGRATION_NOTES.md`](INTEGRATION_NOTES.md)** — the source of truth
