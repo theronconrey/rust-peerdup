@@ -43,20 +43,14 @@ fn required_now(auth: &AuthState, floor: u64) -> u64 {
 /// the loop waits on (the receivers and timers) stays in `sync_loop`.
 struct ShareLoop {
     // What the loop was given; none of it changes.
-    config: ShareConfig,
+    ctx: ShareCtx,
     transfer: Arc<Transfer>,
     gossip: Gossip,
     address_book: AddressBook,
     access: Arc<Access>,
     shares: SharesMap,
-    data_dir: PathBuf,
-    peer_id_hex: String,
-    identity: SigningKey,
-    key: Arc<RwLock<KeyRing>>,
     /// The share root, canonical.
     root: PathBuf,
-    group_id: MemberId,
-    me: MemberId,
     timing: Timing,
     /// When this run started, and how long the node was away before it.
     started: tokio::time::Instant,
@@ -177,14 +171,27 @@ pub(super) async fn sync_loop(
         .await;
     }
 
+    let ctx = ShareCtx {
+        config,
+        data_dir,
+        identity,
+        key,
+        peer_id_hex,
+        group_id,
+        me: me_now,
+    };
+    // The rest of the set-up reads these through the context.
+    let (config, data_dir, identity, key) = ctx.parts();
+    let peer_id_hex = ctx.peer_id_hex.as_str();
+
     seed_address_book(
         &address_book,
-        &data_dir,
+        data_dir,
         &config.id,
         topic,
         &auth_state,
         group_id,
-        &peer_id_hex,
+        peer_id_hex,
     )
     .await;
     access
@@ -209,17 +216,14 @@ pub(super) async fn sync_loop(
         join_content(
             &gossip,
             &address_book,
-            &data_dir,
-            &config,
+            &ctx,
             &auth_state,
-            &peer_id_hex,
             epoch,
             &k,
             &heard_tx,
         )
         .await?
     };
-    let me = MemberId(*identity.verifying_key().as_bytes());
     tracing::info!(share_id = %config.id, root = %root.display(), epoch = content.epoch, "sync started");
 
     // The idle timeout (`idle.rs`): the share's settings, the last-seen
@@ -238,12 +242,12 @@ pub(super) async fn sync_loop(
     }
     let started = tokio::time::Instant::now();
     let mut idle_state = IdleState {
-        settings: settings::load(&data_dir, &config.id).unwrap_or_else(|e| {
+        settings: settings::load(data_dir, &config.id).unwrap_or_else(|e| {
             tracing::warn!(error = ?e, share_id = %config.id,
                 "could not load the share's settings; the idle timeout is off until an Owner's record arrives");
             None
         }),
-        seen: LastSeen::load(&data_dir, &config.id).unwrap_or_else(|e| {
+        seen: LastSeen::load(data_dir, &config.id).unwrap_or_else(|e| {
             tracing::warn!(error = ?e, share_id = %config.id,
                 "could not load the last-seen times; starting afresh");
             LastSeen::default()
@@ -266,18 +270,16 @@ pub(super) async fn sync_loop(
     let mut idle_tick = tokio::time::interval(timing.check_every);
     idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut cache = BlobCache::load(&data_dir, &config.id);
+    let mut cache = BlobCache::load(data_dir, &config.id);
     // The required epoch (`epochs`) is recomputed from the auth state and
     // the floor wherever it's used; both only change on this loop.
-    let epoch_floor = crypto::load_epoch_floor(&data_dir, &config.id);
+    let epoch_floor = crypto::load_epoch_floor(data_dir, &config.id);
     let mut state = {
         let k = key.read().await;
         reconcile_on_start(
-            &config,
+            &ctx,
             &transfer,
             &root,
-            &data_dir,
-            &peer_id_hex,
             &k,
             required_now(&auth_state, epoch_floor),
             &mut cache,
@@ -288,7 +290,7 @@ pub(super) async fn sync_loop(
     // that started it, and our clock brought into it. A record made while
     // the daemon was stopped (`share-reset-clocks --data-dir`) takes
     // effect here.
-    let clock_reset: Option<ClockReset> = clockgen::load(&data_dir, &config.id)
+    let clock_reset: Option<ClockReset> = clockgen::load(data_dir, &config.id)
         .unwrap_or_else(|e| {
             tracing::warn!(error = ?e, share_id = %config.id,
                 "could not load the share's clock reset record; staying in generation 0 until an Owner's record arrives");
@@ -296,10 +298,10 @@ pub(super) async fn sync_loop(
         });
     if let Some(s) = state.as_mut() {
         let clock_gen = clockgen::generation_of(clock_reset.as_ref());
-        if enter_generation(s, clock_gen, &peer_id_hex) {
+        if enter_generation(s, clock_gen, peer_id_hex) {
             tracing::info!(share_id = %config.id, generation = clock_gen,
                 "the share's clocks were reset by an Owner; started a new clock for this node's files");
-            if let Err(e) = persist(&data_dir, &config.id, s) {
+            if let Err(e) = persist(data_dir, &config.id, s) {
                 tracing::warn!(error = ?e, "could not persist state");
             }
         }
@@ -308,7 +310,7 @@ pub(super) async fn sync_loop(
         publish_sync_announce(
             &content.handle,
             s,
-            &identity,
+            identity,
             group_id,
             &auth_state,
             required_now(&auth_state, epoch_floor),
@@ -335,19 +337,13 @@ pub(super) async fn sync_loop(
     let required = required_now(&auth_state, epoch_floor);
 
     let mut this = ShareLoop {
-        config,
+        ctx,
         transfer,
         gossip,
         address_book,
         access,
         shares,
-        data_dir,
-        peer_id_hex,
-        identity,
-        key,
         root,
-        group_id,
-        me,
         timing,
         started,
         away,
@@ -436,17 +432,15 @@ impl ShareLoop {
         // arrived): content moves to its topic now, and the previous one
         // is only read until its drain window ends.
         let (have_epoch, have_key) = {
-            let ring = self.key.read().await;
+            let ring = self.ctx.key.read().await;
             (ring.current_epoch(), *ring.current_key())
         };
         if have_epoch != self.content.epoch {
             match join_content(
                 &self.gossip,
                 &self.address_book,
-                &self.data_dir,
-                &self.config,
+                &self.ctx,
                 &self.auth_state,
-                &self.peer_id_hex,
                 have_epoch,
                 &have_key,
                 &self.heard_tx,
@@ -455,13 +449,14 @@ impl ShareLoop {
             {
                 Ok(next) => {
                     let old = std::mem::replace(&mut self.content, next);
-                    tracing::info!(share_id = %self.config.id, from = old.epoch, to = self.content.epoch,
+                    tracing::info!(share_id = %self.ctx.config.id, from = old.epoch, to = self.content.epoch,
                         "moved the share's gossip to the new key's content topic; the old one drains");
                     // A drain still running for an older epoch ends here.
                     self.draining = Some((old, Drain::new(std::time::Instant::now())));
-                    publish_auth_ops(&self.content.handle, &self.auth_state, &self.config.id).await;
+                    publish_auth_ops(&self.content.handle, &self.auth_state, &self.ctx.config.id)
+                        .await;
                 }
-                Err(e) => tracing::warn!(error = ?e, share_id = %self.config.id,
+                Err(e) => tracing::warn!(error = ?e, share_id = %self.ctx.config.id,
                     "could not join the new key's content topic; retrying"),
             }
         }
@@ -471,7 +466,7 @@ impl ShareLoop {
             .is_some_and(|(_, d)| d.over(std::time::Instant::now()))
         {
             if let Some((old, _)) = self.draining.take() {
-                tracing::info!(share_id = %self.config.id, epoch = old.epoch,
+                tracing::info!(share_id = %self.ctx.config.id, epoch = old.epoch,
                     "left the previous key's content topic");
             }
         }
@@ -479,7 +474,7 @@ impl ShareLoop {
         // designated rotator at once, the others after a grace period
         // (`auto_rotation`). A revocation's key is minted with its Remove.
         {
-            let have = self.key.read().await.current_epoch();
+            let have = self.ctx.key.read().await.current_epoch();
             let gap_age = if self.auth_state.required_epoch() > have {
                 self.gap_since
                     .get_or_insert_with(tokio::time::Instant::now)
@@ -495,39 +490,32 @@ impl ShareLoop {
                 .is_none_or(|t| tokio::time::Instant::now() >= t);
             match auto_rotation(
                 &self.auth_state,
-                self.group_id,
-                self.me,
+                self.ctx.group_id,
+                self.ctx.me,
                 have,
                 buffered,
                 gap_age,
             ) {
                 AutoRotate::Now if may_try => {
-                    match auto_rotate(
-                        &self.config,
-                        &self.data_dir,
-                        &self.identity,
-                        &self.key,
-                        &self.auth_state,
-                        &mut self.pending_rotations,
-                    )
-                    .await
+                    match auto_rotate(&self.ctx, &self.auth_state, &mut self.pending_rotations)
+                        .await
                     {
                         Ok(epoch) => {
                             self.rotate_retry = None;
-                            tracing::info!(share_id = %self.config.id, epoch,
+                            tracing::info!(share_id = %self.ctx.config.id, epoch,
                                 "a member left: rotated the share key and queued it for the remaining members");
                         }
                         Err(e) => {
                             self.rotate_retry =
                                 Some(tokio::time::Instant::now() + ANNOUNCE_INTERVAL);
-                            tracing::warn!(error = ?e, share_id = %self.config.id,
+                            tracing::warn!(error = ?e, share_id = %self.ctx.config.id,
                                 "a member left, but rotating the share key failed; retrying");
                         }
                     }
                 }
                 AutoRotate::Wait if !self.told_wait => {
                     self.told_wait = true;
-                    tracing::info!(share_id = %self.config.id, have, grace_secs = LEAVE_ROTATE_GRACE.as_secs(),
+                    tracing::info!(share_id = %self.ctx.config.id, have, grace_secs = LEAVE_ROTATE_GRACE.as_secs(),
                         "a member left; waiting for the share's first Owner to send the next key \
                          (this node mints it if it hasn't arrived after the grace period)");
                 }
@@ -544,10 +532,10 @@ impl ShareLoop {
             self.refused.clear();
             self.refused_under = self.required;
         }
-        let have = self.key.read().await.current_epoch();
+        let have = self.ctx.key.read().await.current_epoch();
         let stale = self.state.as_ref().is_some_and(|s| {
             epochs::needs_republish(s.epoch, have, self.required)
-                && announce::may_publish(&self.auth_state, self.group_id, &self.identity)
+                && announce::may_publish(&self.auth_state, self.ctx.group_id, &self.ctx.identity)
         });
         if epochs::may_encrypt(have, self.required)
             && (self.held_back || (stale && have > self.republished_at))
@@ -555,13 +543,11 @@ impl ShareLoop {
             self.held_back = false;
             self.republished_at = have;
             let outcome = {
-                let k = self.key.read().await;
+                let k = self.ctx.key.read().await;
                 publish_current(
-                    &self.config,
+                    &self.ctx,
                     &self.transfer,
                     &self.root,
-                    &self.data_dir,
-                    &self.peer_id_hex,
                     &k,
                     self.required,
                     self.state.as_ref(),
@@ -571,10 +557,8 @@ impl ShareLoop {
             };
             if let Some(s) = handle_published(
                 outcome,
-                &self.config.id,
+                &self.ctx,
                 &self.content.handle,
-                &self.identity,
-                self.group_id,
                 &self.auth_state,
                 self.required,
                 &mut self.held_back,
@@ -589,15 +573,13 @@ impl ShareLoop {
     /// The share root changed and has been quiet since: publish a new
     /// version if there is one.
     async fn on_settled(&mut self) {
-        tracing::debug!(share_id = %self.config.id, "filesystem changed; checking for a new version");
+        tracing::debug!(share_id = %self.ctx.config.id, "filesystem changed; checking for a new version");
         let outcome = {
-            let k = self.key.read().await;
+            let k = self.ctx.key.read().await;
             publish_current(
-                &self.config,
+                &self.ctx,
                 &self.transfer,
                 &self.root,
-                &self.data_dir,
-                &self.peer_id_hex,
                 &k,
                 self.required,
                 self.state.as_ref(),
@@ -607,10 +589,8 @@ impl ShareLoop {
         };
         if let Some(mut s) = handle_published(
             outcome,
-            &self.config.id,
+            &self.ctx,
             &self.content.handle,
-            &self.identity,
-            self.group_id,
             &self.auth_state,
             self.required,
             &mut self.held_back,
@@ -622,9 +602,9 @@ impl ShareLoop {
             if enter_generation(
                 &mut s,
                 clockgen::generation_of(self.clock_reset.as_ref()),
-                &self.peer_id_hex,
+                &self.ctx.peer_id_hex,
             ) {
-                if let Err(e) = persist(&self.data_dir, &self.config.id, &s) {
+                if let Err(e) = persist(&self.ctx.data_dir, &self.ctx.config.id, &s) {
                     tracing::warn!(error = ?e, "could not persist state");
                 }
             }
@@ -639,32 +619,35 @@ impl ShareLoop {
             publish_sync_announce(
                 &self.content.handle,
                 s,
-                &self.identity,
-                self.group_id,
+                &self.ctx.identity,
+                self.ctx.group_id,
                 &self.auth_state,
                 self.required,
             )
             .await;
         }
-        publish_auth_ops(&self.content.handle, &self.auth_state, &self.config.id).await;
+        publish_auth_ops(&self.content.handle, &self.auth_state, &self.ctx.config.id).await;
         // On the lobby: our rotations, and the ops that make us an
         // Owner, so a member that missed them can check our
         // rotations and follow us to the new content topic.
         if !self.pending_rotations.is_empty() {
             publish_ops(
                 &self.lobby,
-                &self.auth_state.owner_grant_past(self.group_id, self.me),
-                &self.config.id,
+                &self
+                    .auth_state
+                    .owner_grant_past(self.ctx.group_id, self.ctx.me),
+                &self.ctx.config.id,
                 "lobby auth ops",
             )
             .await;
-            publish_pending_rotations(&self.lobby, &self.pending_rotations, &self.config.id).await;
+            publish_pending_rotations(&self.lobby, &self.pending_rotations, &self.ctx.config.id)
+                .await;
         }
         if let Some(s) = &self.idle_state.settings {
             publish_msg(
                 &self.content.handle,
                 ShareMsg::Settings(s.clone()),
-                &self.config.id,
+                &self.ctx.config.id,
                 "settings",
             )
             .await;
@@ -673,7 +656,7 @@ impl ShareLoop {
             publish_msg(
                 &self.content.handle,
                 ShareMsg::ClockReset(r.clone()),
-                &self.config.id,
+                &self.ctx.config.id,
                 "clock reset",
             )
             .await;
@@ -681,7 +664,7 @@ impl ShareLoop {
         // Members with an open connection through the gate are online.
         let now = skew::wall_now();
         for m in self.access.connected() {
-            if self.auth_state.is_member(self.group_id, m) {
+            if self.auth_state.is_member(self.ctx.group_id, m) {
                 self.idle_state.seen.observe(m, now, now);
             }
         }
@@ -689,15 +672,15 @@ impl ShareLoop {
         if tick_at >= self.presence_due {
             self.presence_due = tick_at + self.timing.presence_every;
             let p = Presence::sign(
-                &self.identity,
-                self.group_id,
+                &self.ctx.identity,
+                self.ctx.group_id,
                 now,
                 self.idle_state.seen.view(self.timing.view_granularity),
             );
             publish_msg(
                 &self.content.handle,
                 ShareMsg::Presence(p),
-                &self.config.id,
+                &self.ctx.config.id,
                 "presence",
             )
             .await;
@@ -707,9 +690,9 @@ impl ShareLoop {
             if let Err(e) = self
                 .idle_state
                 .seen
-                .save(&self.data_dir, &self.config.id, now)
+                .save(&self.ctx.data_dir, &self.ctx.config.id, now)
             {
-                tracing::warn!(error = ?e, share_id = %self.config.id, "could not save the last-seen times");
+                tracing::warn!(error = ?e, share_id = %self.ctx.config.id, "could not save the last-seen times");
             }
         }
     }
@@ -718,52 +701,53 @@ impl ShareLoop {
     /// no longer an Owner, and remove the members who are due.
     async fn on_idle_tick(&mut self) {
         let now = skew::wall_now();
-        let have = self.key.read().await.current_epoch();
+        let have = self.ctx.key.read().await.current_epoch();
         // A record whose author is no longer an Owner is refused by
         // anyone who hasn't accepted it yet: the designated Owner
         // signs the same value again.
-        if self.auth_state.designated_owner(self.group_id) == Some(self.me) {
+        if self.auth_state.designated_owner(self.ctx.group_id) == Some(self.ctx.me) {
             if let Some(again) = settings::resign_if_stale(
                 self.idle_state.settings.as_ref(),
                 &self.auth_state,
-                self.group_id,
-                &self.identity,
+                self.ctx.group_id,
+                &self.ctx.identity,
             ) {
-                match settings::save(&self.data_dir, &self.config.id, &again) {
+                match settings::save(&self.ctx.data_dir, &self.ctx.config.id, &again) {
                     Ok(()) => {
-                        tracing::info!(share_id = %self.config.id,
+                        tracing::info!(share_id = %self.ctx.config.id,
                             "signed the share's settings again: their author is no longer an Owner");
                         self.idle_state.settings = Some(again);
                     }
                     Err(e) => {
-                        tracing::warn!(error = ?e, share_id = %self.config.id, "could not save the share's settings")
+                        tracing::warn!(error = ?e, share_id = %self.ctx.config.id, "could not save the share's settings")
                     }
                 }
             }
             if let Some(again) = clockgen::resign_if_stale(
                 self.clock_reset.as_ref(),
                 &self.auth_state,
-                self.group_id,
-                &self.identity,
+                self.ctx.group_id,
+                &self.ctx.identity,
             ) {
-                match clockgen::save(&self.data_dir, &self.config.id, &again) {
+                match clockgen::save(&self.ctx.data_dir, &self.ctx.config.id, &again) {
                     Ok(()) => {
-                        tracing::info!(share_id = %self.config.id, generation = again.generation,
+                        tracing::info!(share_id = %self.ctx.config.id, generation = again.generation,
                             "signed the share's clock reset again: its author is no longer an Owner");
                         self.clock_reset = Some(again);
                     }
                     Err(e) => {
-                        tracing::warn!(error = ?e, share_id = %self.config.id, "could not save the share's clock reset")
+                        tracing::warn!(error = ?e, share_id = %self.ctx.config.id, "could not save the share's clock reset")
                     }
                 }
             }
         }
         self.idle_state
             .clock
-            .retain_members(&member_ids(&self.auth_state, self.group_id));
+            .retain_members(&member_ids(&self.auth_state, self.ctx.group_id));
         let situation = idle::Situation {
             timeout: self.idle_state.timeout(),
-            is_owner: self.auth_state.role_of(self.group_id, self.me) == Some(AuthRole::Owner),
+            is_owner: self.auth_state.role_of(self.ctx.group_id, self.ctx.me)
+                == Some(AuthRole::Owner),
             uptime: self.started.elapsed(),
             away: self.away,
             fresh_view: self.fresh_view,
@@ -772,7 +756,7 @@ impl ShareLoop {
             rotation_buffered: self.rotation_buffer.iter().any(|r| r.epoch > have),
             clock: self
                 .idle_state
-                .clock_estimate(&self.auth_state, self.group_id, self.me),
+                .clock_estimate(&self.auth_state, self.ctx.group_id, self.ctx.me),
         };
         match idle::may_enforce(&situation, &self.timing) {
             Err(hold) => {
@@ -782,18 +766,18 @@ impl ShareLoop {
                     self.idle_hold = Some(hold);
                     match hold {
                         idle::Hold::ClockSkewed => tracing::warn!(
-                            share_id = %self.config.id,
+                            share_id = %self.ctx.config.id,
                             offset_secs = situation.clock.offset().unwrap_or(0),
                             tolerance_secs = skew::CLOCK_TOLERANCE_SECS,
                             "not removing idle members: by the other members' clocks this node's clock is {} theirs; fix the clock (is NTP running?)",
                             skew::describe_offset(situation.clock.offset().unwrap_or(0))),
                         idle::Hold::ClockUnchecked => tracing::info!(
-                            share_id = %self.config.id, clock = ?situation.clock,
+                            share_id = %self.ctx.config.id, clock = ?situation.clock,
                             "not removing idle members for now: too few members online to check this node's clock"),
                         idle::Hold::BackFromAbsence | idle::Hold::KeyInFlight => tracing::info!(
-                            share_id = %self.config.id, ?hold, "not removing idle members for now"),
+                            share_id = %self.ctx.config.id, ?hold, "not removing idle members for now"),
                         _ => {
-                            tracing::debug!(share_id = %self.config.id, ?hold, "not removing idle members")
+                            tracing::debug!(share_id = %self.ctx.config.id, ?hold, "not removing idle members")
                         }
                     }
                 }
@@ -802,8 +786,8 @@ impl ShareLoop {
                 self.idle_hold = None;
                 let due = idle_due(
                     &self.auth_state,
-                    self.group_id,
-                    self.me,
+                    self.ctx.group_id,
+                    self.ctx.me,
                     &self.idle_state.seen,
                     timeout,
                     now,
@@ -813,10 +797,7 @@ impl ShareLoop {
                 if !due.is_empty() {
                     let targets: Vec<MemberId> = due.iter().map(|d| d.member).collect();
                     match remove_members_live(
-                        &self.config,
-                        &self.data_dir,
-                        &self.identity,
-                        &self.key,
+                        &self.ctx,
                         &mut self.auth_state,
                         &mut self.pending_rotations,
                         &targets,
@@ -826,28 +807,28 @@ impl ShareLoop {
                     {
                         Ok(epoch) => {
                             for d in &due {
-                                tracing::info!(share_id = %self.config.id, member = %d.member.to_hex(),
+                                tracing::info!(share_id = %self.ctx.config.id, member = %d.member.to_hex(),
                                     last_seen = %lastseen::describe_time(d.last_seen),
                                     idle_timeout = %settings::format_duration(timeout),
                                     "removed an idle member");
                             }
-                            tracing::info!(share_id = %self.config.id, removed = due.len(), epoch,
+                            tracing::info!(share_id = %self.ctx.config.id, removed = due.len(), epoch,
                                 "rotated the share key once for the idle members removed");
                         }
                         Err(e) => {
-                            tracing::warn!(error = ?e, share_id = %self.config.id, "removing idle members failed")
+                            tracing::warn!(error = ?e, share_id = %self.ctx.config.id, "removing idle members failed")
                         }
                     }
                     self.access
                         .set_members(
-                            &self.config.id,
-                            member_ids(&self.auth_state, self.group_id),
-                            &self.auth_state.departed(self.group_id),
+                            &self.ctx.config.id,
+                            member_ids(&self.auth_state, self.ctx.group_id),
+                            &self.auth_state.departed(self.ctx.group_id),
                         )
                         .await;
                     self.idle_state
                         .seen
-                        .sync_members(&member_ids(&self.auth_state, self.group_id), now);
+                        .sync_members(&member_ids(&self.auth_state, self.ctx.group_id), now);
                 }
             }
         }
@@ -859,10 +840,7 @@ impl ShareLoop {
         let after = handle_share_command(
             cmd,
             &self.access,
-            &self.config,
-            &self.data_dir,
-            &self.identity,
-            &self.key,
+            &self.ctx,
             &mut self.auth_state,
             &mut self.pending_rotations,
             self.epoch_floor,
@@ -872,42 +850,42 @@ impl ShareLoop {
         match after {
             AfterCommand::Continue => {}
             AfterCommand::Exit => {
-                self.access.remove_share(&self.config.id).await;
+                self.access.remove_share(&self.ctx.config.id).await;
                 return AfterCommand::Exit;
             }
             leave @ AfterCommand::Leave(_) => return leave,
         }
         // `share-reset-clocks` saved a new record: take it up.
-        match clockgen::load(&self.data_dir, &self.config.id) {
+        match clockgen::load(&self.ctx.data_dir, &self.ctx.config.id) {
             Ok(Some(r)) if r.generation > clockgen::generation_of(self.clock_reset.as_ref()) => {
                 let clock_gen = r.generation;
                 self.clock_reset = Some(r);
                 // Whatever is being fetched is from the old generation.
                 self.fetch = None;
                 if let Some(s) = self.state.as_mut() {
-                    if enter_generation(s, clock_gen, &self.peer_id_hex) {
-                        if let Err(e) = persist(&self.data_dir, &self.config.id, s) {
+                    if enter_generation(s, clock_gen, &self.ctx.peer_id_hex) {
+                        if let Err(e) = persist(&self.ctx.data_dir, &self.ctx.config.id, s) {
                             tracing::warn!(error = ?e, "could not persist state");
                         }
                     }
                 }
-                tracing::info!(share_id = %self.config.id, generation = clock_gen,
+                tracing::info!(share_id = %self.ctx.config.id, generation = clock_gen,
                     "reset the share's clocks; telling the members");
             }
             Ok(_) => {}
-            Err(e) => tracing::warn!(error = ?e, share_id = %self.config.id,
+            Err(e) => tracing::warn!(error = ?e, share_id = %self.ctx.config.id,
                 "could not read the share's clock reset record"),
         }
         // An invite or a revocation may have changed who's in.
         self.access
             .set_members(
-                &self.config.id,
-                member_ids(&self.auth_state, self.group_id),
-                &self.auth_state.departed(self.group_id),
+                &self.ctx.config.id,
+                member_ids(&self.auth_state, self.ctx.group_id),
+                &self.auth_state.departed(self.ctx.group_id),
             )
             .await;
         self.idle_state.seen.sync_members(
-            &member_ids(&self.auth_state, self.group_id),
+            &member_ids(&self.auth_state, self.ctx.group_id),
             skew::wall_now(),
         );
         AfterCommand::Continue
@@ -925,8 +903,7 @@ impl ShareLoop {
         let ShareLoop {
             fetch,
             access,
-            config,
-            data_dir,
+            ctx,
             content,
             draining,
             lobby,
@@ -935,8 +912,9 @@ impl ShareLoop {
             ..
         } = self;
         drop(fetch);
+        let (config, data_dir) = (&ctx.config, ctx.data_dir.as_path());
         access.drop_blobs(&config.id);
-        let (tomb, ops) = tombstone::load(&data_dir, &config.id)?;
+        let (tomb, ops) = tombstone::load(data_dir, &config.id)?;
         // Keep the topics we are on (no leave and re-join); the readers
         // stop, the tombstone reads them itself.
         let ContentTopic {
@@ -956,7 +934,7 @@ impl ShareLoop {
             content_handle,
             &access,
             &shares,
-            &data_dir,
+            data_dir,
             cmd_rx,
             notices,
         )
@@ -981,25 +959,25 @@ impl ShareLoop {
             match wire::foreign_version(&payload) {
                 Some(theirs) if !self.told_other_wire => {
                     self.told_other_wire = true;
-                    tracing::warn!(share_id = %self.config.id, theirs, ours = wire::WIRE_VERSION,
+                    tracing::warn!(share_id = %self.ctx.config.id, theirs, ours = wire::WIRE_VERSION,
                         "a member runs a rust-peerdup with another gossip wire format and can't sync \
                          with this node; every member must run the same version");
                 }
                 _ => {
-                    tracing::debug!(share_id = %self.config.id, len = payload.len(), "ignoring a message that isn't wire v6")
+                    tracing::debug!(share_id = %self.ctx.config.id, len = payload.len(), "ignoring a message that isn't wire v6")
                 }
             }
             return false;
         };
         #[cfg(feature = "topic-test-hooks")]
-        tracing::info!(share_id = %self.config.id, topic = %heard, kind = topics::kind(&msg),
+        tracing::info!(share_id = %self.ctx.config.id, topic = %heard, kind = topics::kind(&msg),
             "test hook: gossip message received");
         // The lobby carries only rotations and auth ops; anything
         // else there is from a node that doesn't follow the format.
         if heard == Heard::Lobby && !topics::lobby_accepts(&msg) {
             if !self.told_lobby {
                 self.told_lobby = true;
-                tracing::warn!(share_id = %self.config.id, kind = topics::kind(&msg),
+                tracing::warn!(share_id = %self.ctx.config.id, kind = topics::kind(&msg),
                     "ignored a message on the share's lobby topic, which carries only key \
                      rotations and auth ops (a member on another rust-peerdup version?)");
             }
@@ -1028,14 +1006,19 @@ impl ShareLoop {
     /// Membership ops from a member.
     async fn on_auth_ops(&mut self, ops: Vec<Vec<u8>>) {
         let before = self.auth_state.ops().len();
-        match apply_auth_ops(&mut self.auth_state, ops, &self.data_dir, &self.config.id) {
+        match apply_auth_ops(
+            &mut self.auth_state,
+            ops,
+            &self.ctx.data_dir,
+            &self.ctx.config.id,
+        ) {
             Ok(0) => {}
             Ok(_) => {
                 self.access
                     .set_members(
-                        &self.config.id,
-                        member_ids(&self.auth_state, self.group_id),
-                        &self.auth_state.departed(self.group_id),
+                        &self.ctx.config.id,
+                        member_ids(&self.auth_state, self.ctx.group_id),
+                        &self.auth_state.departed(self.ctx.group_id),
                     )
                     .await;
                 // Authoring an op is activity; counted when the
@@ -1047,20 +1030,22 @@ impl ShareLoop {
                     .collect();
                 self.idle_state
                     .seen
-                    .sync_members(&member_ids(&self.auth_state, self.group_id), now);
+                    .sync_members(&member_ids(&self.auth_state, self.ctx.group_id), now);
                 for a in authors {
-                    if self.auth_state.is_member(self.group_id, a) {
+                    if self.auth_state.is_member(self.ctx.group_id, a) {
                         self.idle_state.seen.observe(a, now, now);
                     }
                 }
             }
-            Err(e) => tracing::warn!(error = ?e, share_id = %self.config.id, "auth apply failed"),
+            Err(e) => {
+                tracing::warn!(error = ?e, share_id = %self.ctx.config.id, "auth apply failed")
+            }
         }
     }
 
     /// A member is online, with what it has seen of the others.
     fn on_presence(&mut self, p: Presence) {
-        if p.sender == self.me {
+        if p.sender == self.ctx.me {
             return;
         }
         let now = skew::wall_now();
@@ -1068,7 +1053,7 @@ impl ShareLoop {
         // (`skew.rs`), even one too far ahead to count as
         // activity: that is how a slow clock here shows.
         let checked = p
-            .verify_sender(&self.auth_state, self.group_id)
+            .verify_sender(&self.auth_state, self.ctx.group_id)
             .map(|()| {
                 self.idle_state.clock.record(
                     p.sender,
@@ -1082,12 +1067,12 @@ impl ShareLoop {
                 p.apply(
                     &mut self.idle_state.seen,
                     &self.auth_state,
-                    self.group_id,
+                    self.ctx.group_id,
                     now,
                 );
                 self.fresh_view = true;
             }
-            Err(e) => tracing::debug!(error = %e, share_id = %self.config.id,
+            Err(e) => tracing::debug!(error = %e, share_id = %self.ctx.config.id,
                 sender = %p.sender.to_hex(), "ignoring a presence message"),
         }
     }
@@ -1098,20 +1083,20 @@ impl ShareLoop {
             self.idle_state.settings.as_ref(),
             &incoming,
             &self.auth_state,
-            self.group_id,
+            self.ctx.group_id,
         ) {
             Ok(true) => {
-                if let Err(e) = settings::save(&self.data_dir, &self.config.id, &incoming) {
-                    tracing::warn!(error = ?e, share_id = %self.config.id, "could not save the share's settings");
+                if let Err(e) = settings::save(&self.ctx.data_dir, &self.ctx.config.id, &incoming) {
+                    tracing::warn!(error = ?e, share_id = %self.ctx.config.id, "could not save the share's settings");
                 }
-                tracing::info!(share_id = %self.config.id, author = %incoming.author.to_hex(),
+                tracing::info!(share_id = %self.ctx.config.id, author = %incoming.author.to_hex(),
                     idle_timeout = %settings::describe(incoming.idle_timeout_secs),
                     "share settings changed");
                 self.idle_state.settings = Some(incoming);
             }
             Ok(false) => {}
             Err(e) => {
-                tracing::debug!(error = %e, share_id = %self.config.id, "ignoring share settings")
+                tracing::debug!(error = %e, share_id = %self.ctx.config.id, "ignoring share settings")
             }
         }
     }
@@ -1122,11 +1107,11 @@ impl ShareLoop {
             self.clock_reset.as_ref(),
             &incoming,
             &self.auth_state,
-            self.group_id,
+            self.ctx.group_id,
         ) {
             Ok(true) => {
-                if let Err(e) = clockgen::save(&self.data_dir, &self.config.id, &incoming) {
-                    tracing::warn!(error = ?e, share_id = %self.config.id, "could not save the share's clock reset");
+                if let Err(e) = clockgen::save(&self.ctx.data_dir, &self.ctx.config.id, &incoming) {
+                    tracing::warn!(error = ?e, share_id = %self.ctx.config.id, "could not save the share's clock reset");
                 }
                 let went_up =
                     incoming.generation > clockgen::generation_of(self.clock_reset.as_ref());
@@ -1139,19 +1124,19 @@ impl ShareLoop {
                     self.fetch = None;
                     self.waiting = None;
                     if let Some(s) = self.state.as_mut() {
-                        if enter_generation(s, clock_gen, &self.peer_id_hex) {
-                            if let Err(e) = persist(&self.data_dir, &self.config.id, s) {
+                        if enter_generation(s, clock_gen, &self.ctx.peer_id_hex) {
+                            if let Err(e) = persist(&self.ctx.data_dir, &self.ctx.config.id, s) {
                                 tracing::warn!(error = ?e, "could not persist state");
                             }
                         }
                     }
-                    tracing::info!(share_id = %self.config.id, generation = clock_gen, author = %author.to_hex(),
+                    tracing::info!(share_id = %self.ctx.config.id, generation = clock_gen, author = %author.to_hex(),
                         "the share's clocks were reset by an Owner; started a new clock for this node's files");
                 }
             }
             Ok(false) => {}
             Err(e) => {
-                tracing::debug!(error = %e, share_id = %self.config.id, "ignoring a clock reset")
+                tracing::debug!(error = %e, share_id = %self.ctx.config.id, "ignoring a clock reset")
             }
         }
     }
@@ -1160,28 +1145,24 @@ impl ShareLoop {
     async fn on_key_rotation(&mut self, rot: SignedRotation) {
         if let Err(e) = apply_key_rotation(
             rot,
+            &self.ctx,
             &self.auth_state,
-            self.group_id,
-            &self.identity,
-            &self.key,
             &mut self.rotation_buffer,
-            &self.data_dir,
-            &self.config.id,
             &mut self.epoch_floor,
         )
         .await
         {
-            tracing::warn!(error = ?e, share_id = %self.config.id, "key rotation handler failed");
+            tracing::warn!(error = ?e, share_id = %self.ctx.config.id, "key rotation handler failed");
         }
     }
 
     /// A member announced a version: ignore it, merge its clock, or fetch it.
     async fn on_announce(&mut self, ann: Announce) {
-        if ann.provider == self.peer_id_hex {
+        if ann.provider == self.ctx.peer_id_hex {
             return; // our own, echoed back
         }
-        if let Err(e) = ann.verify(&self.auth_state, self.group_id) {
-            tracing::warn!(error = %e, share_id = %self.config.id, provider = %ann.provider, "ignoring announce");
+        if let Err(e) = ann.verify(&self.auth_state, self.ctx.group_id) {
+            tracing::warn!(error = %e, share_id = %self.ctx.config.id, provider = %ann.provider, "ignoring announce");
             return;
         }
         // A signed announce is activity, at the version's time.
@@ -1197,13 +1178,13 @@ impl ShareLoop {
         // can't check until an Owner's record for it arrives.
         let clock_gen = clockgen::generation_of(self.clock_reset.as_ref());
         if ann.clock.generation() != clock_gen {
-            tracing::debug!(share_id = %self.config.id, provider = %ann.provider,
+            tracing::debug!(share_id = %self.ctx.config.id, provider = %ann.provider,
                 theirs = ann.clock.generation(), ours = clock_gen,
                 "ignoring an announce from another clock generation");
             return;
         }
         if self.refused.contains(&ann.manifest) {
-            tracing::debug!(share_id = %self.config.id, manifest = %ann.manifest,
+            tracing::debug!(share_id = %self.ctx.config.id, manifest = %ann.manifest,
                 "ignoring a re-announce of a version refused for its key epoch");
             return;
         }
@@ -1231,7 +1212,7 @@ impl ShareLoop {
                 && s.base != s.manifest
             {
                 s.base = s.manifest.clone();
-                if let Err(e) = persist(&self.data_dir, &self.config.id, s) {
+                if let Err(e) = persist(&self.ctx.data_dir, &self.ctx.config.id, s) {
                     tracing::warn!(error = ?e, "could not persist state");
                 }
             }
@@ -1240,15 +1221,15 @@ impl ShareLoop {
         // reset every member is in that position): nothing to fetch.
         if let Some(s) = self.state.as_mut() {
             if merge_same_files(s, &remote) {
-                tracing::info!(share_id = %self.config.id, provider = %remote.provider, clock = ?s.clock.0,
+                tracing::info!(share_id = %self.ctx.config.id, provider = %remote.provider, clock = ?s.clock.0,
                     "a member has the same files as this node: merged its clock, nothing to fetch");
-                if let Err(e) = persist(&self.data_dir, &self.config.id, s) {
+                if let Err(e) = persist(&self.ctx.data_dir, &self.ctx.config.id, s) {
                     tracing::warn!(error = ?e, "could not persist state");
                 }
                 return;
             }
         }
-        match judge(&self.config.id, self.state.as_ref(), &remote) {
+        match judge(&self.ctx.config.id, self.state.as_ref(), &remote) {
             Verdict::Ignore | Verdict::LocalWins => {}
             Verdict::Fetch { .. } if self.fetch.is_some() => {
                 // One fetch per share at a time; keep the newest
@@ -1257,7 +1238,7 @@ impl ShareLoop {
                     n.clock.compare(&remote.clock) == ClockOrdering::SelfDominates
                 });
                 if !older {
-                    tracing::debug!(share_id = %self.config.id, "a fetch is running; queued the announce");
+                    tracing::debug!(share_id = %self.ctx.config.id, "a fetch is running; queued the announce");
                     self.waiting = Some(remote);
                 }
             }
@@ -1266,10 +1247,9 @@ impl ShareLoop {
                     start_fetch(
                         &mut self.fetch_seq,
                         remote,
-                        &self.config.id,
+                        &self.ctx,
                         &self.transfer,
                         &self.root,
-                        &self.key,
                         self.required,
                         &self.fetch_tx,
                     )
@@ -1283,7 +1263,7 @@ impl ShareLoop {
     /// then start on the announce that waited.
     async fn on_fetch_done(&mut self, done: FetchDone) {
         if self.fetch.as_ref().map(|f| f.generation) != Some(done.generation) {
-            tracing::debug!(share_id = %self.config.id, "discarding the result of a superseded fetch");
+            tracing::debug!(share_id = %self.ctx.config.id, "discarding the result of a superseded fetch");
             return;
         }
         self.fetch = None;
@@ -1297,7 +1277,7 @@ impl ShareLoop {
         match result {
             Err(e) => match e.downcast_ref::<transfer::EpochRefused>() {
                 Some(refusal) => {
-                    tracing::warn!(share_id = %self.config.id, provider = %remote.provider,
+                    tracing::warn!(share_id = %self.ctx.config.id, provider = %remote.provider,
                         manifest = %remote.manifest, version_hash = %remote.version_hash,
                         "refused a remote version: {refusal}");
                     if self.refused.len() >= REFUSED_MEMO_CAP {
@@ -1306,15 +1286,15 @@ impl ShareLoop {
                     self.refused.insert(remote.manifest.clone());
                 }
                 None => {
-                    tracing::warn!(error = ?e, share_id = %self.config.id, "apply_remote failed")
+                    tracing::warn!(error = ?e, share_id = %self.ctx.config.id, "apply_remote failed")
                 }
             },
             // The share may have moved on while the fetch ran (a
             // local edit, or a version applied in between), so
             // decide again before touching the root.
-            Ok(staged) => match judge(&self.config.id, self.state.as_ref(), &remote) {
+            Ok(staged) => match judge(&self.ctx.config.id, self.state.as_ref(), &remote) {
                 Verdict::Ignore => {
-                    tracing::info!(share_id = %self.config.id, version_hash = %remote.version_hash,
+                    tracing::info!(share_id = %self.ctx.config.id, version_hash = %remote.version_hash,
                         "fetched version is no longer newer; discarding");
                 }
                 Verdict::LocalWins => drop(staged),
@@ -1325,31 +1305,32 @@ impl ShareLoop {
                     self.state.as_ref(),
                     &mut self.cache,
                     concurrent,
-                    &self.peer_id_hex[..8],
+                    &self.ctx.peer_id_hex[..8],
                 ) {
                     Ok((new_state, blobs, rescan)) => {
                         // We serve it from now on (we announce it
                         // below): its blobs become fetchable by
                         // this share's members.
-                        self.access.record_version(&self.config.id, blobs);
+                        self.access.record_version(&self.ctx.config.id, blobs);
                         if rescan {
                             // Conflict copies or files kept from our
                             // side: publish them as a newer version.
                             let _ = self.watch_tx.send(());
                         }
-                        tracing::info!(share_id = %self.config.id, version_hash = %new_state.version_hash,
+                        tracing::info!(share_id = %self.ctx.config.id, version_hash = %new_state.version_hash,
                             epoch = new_state.epoch, "applied remote version");
-                        if let Err(e) = persist(&self.data_dir, &self.config.id, &new_state) {
+                        if let Err(e) = persist(&self.ctx.data_dir, &self.ctx.config.id, &new_state)
+                        {
                             tracing::warn!(error = ?e, "could not persist state");
                         }
-                        if let Err(e) = self.cache.save(&self.data_dir, &self.config.id) {
+                        if let Err(e) = self.cache.save(&self.ctx.data_dir, &self.ctx.config.id) {
                             tracing::warn!(error = ?e, "could not save blob cache");
                         }
                         publish_sync_announce(
                             &self.content.handle,
                             &new_state,
-                            &self.identity,
-                            self.group_id,
+                            &self.ctx.identity,
+                            self.ctx.group_id,
                             &self.auth_state,
                             self.required,
                         )
@@ -1357,7 +1338,7 @@ impl ShareLoop {
                         self.state = Some(new_state);
                     }
                     Err(e) => {
-                        tracing::warn!(error = ?e, share_id = %self.config.id, "apply_remote failed")
+                        tracing::warn!(error = ?e, share_id = %self.ctx.config.id, "apply_remote failed")
                     }
                 },
             },
@@ -1368,17 +1349,16 @@ impl ShareLoop {
             .take()
             .filter(|q| q.clock.generation() == clock_gen)
         {
-            match judge(&self.config.id, self.state.as_ref(), &queued) {
+            match judge(&self.ctx.config.id, self.state.as_ref(), &queued) {
                 Verdict::Fetch { .. } if self.refused.contains(&queued.manifest) => {}
                 Verdict::Fetch { .. } => {
                     self.fetch = Some(
                         start_fetch(
                             &mut self.fetch_seq,
                             queued,
-                            &self.config.id,
+                            &self.ctx,
                             &self.transfer,
                             &self.root,
-                            &self.key,
                             self.required,
                             &self.fetch_tx,
                         )
@@ -1394,17 +1374,15 @@ impl ShareLoop {
 /// Log and announce what `publish_current` did, and return the new state
 /// if there is one. A held-back change sets `held_back`, so the loop
 /// publishes it once the rotated key arrives.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_published(
     outcome: Result<Published>,
-    share_id: &str,
+    ctx: &ShareCtx,
     topic_handle: &GossipHandle,
-    identity: &SigningKey,
-    group_id: MemberId,
     auth_state: &AuthState,
     required: u64,
     held_back: &mut bool,
 ) -> Option<ShareState> {
+    let (share_id, identity, group_id) = (ctx.config.id.as_str(), &ctx.identity, ctx.group_id);
     let new_state = match outcome {
         Ok(Published::Unchanged) => return None,
         Ok(Published::Held { have, required }) => {

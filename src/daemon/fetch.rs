@@ -28,17 +28,16 @@ pub(super) struct FetchDone {
 /// `min_epoch` is the required epoch when the fetch starts; the loop
 /// checks the staged version again at commit time against the required
 /// epoch then.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn start_fetch(
     generation: &mut u64,
     remote: RemoteVersion,
-    share_id: &str,
+    ctx: &ShareCtx,
     transfer: &Arc<Transfer>,
     root: &Path,
-    key: &Arc<RwLock<KeyRing>>,
     min_epoch: u64,
     tx: &mpsc::Sender<FetchDone>,
 ) -> FetchTask {
+    let (share_id, key) = (ctx.config.id.as_str(), &ctx.key);
     *generation += 1;
     let generation = *generation;
     tracing::info!(

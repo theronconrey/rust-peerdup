@@ -584,5 +584,29 @@ async fn run_share(
     }
 }
 
+/// Who this node is in one share, and where the share's state is: fixed
+/// when the share starts. Functions that need several of these take the
+/// context instead of each piece.
+struct ShareCtx {
+    config: ShareConfig,
+    data_dir: PathBuf,
+    /// This node's key, and the share's keyring.
+    identity: SigningKey,
+    key: Arc<RwLock<KeyRing>>,
+    /// Derived from the two above: the identity in hex, the share's group
+    /// in the membership log, and this node as a member of it.
+    peer_id_hex: String,
+    group_id: MemberId,
+    me: MemberId,
+}
+
+impl ShareCtx {
+    /// The four most functions want, with the types they had as
+    /// separate arguments.
+    fn parts(&self) -> (&ShareConfig, &Path, &SigningKey, &Arc<RwLock<KeyRing>>) {
+        (&self.config, &self.data_dir, &self.identity, &self.key)
+    }
+}
+
 #[cfg(test)]
 mod tests;

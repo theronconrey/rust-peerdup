@@ -74,17 +74,19 @@ pub(super) fn persist(data_dir: &Path, share_id: &str, s: &ShareState) -> Result
 /// key hasn't arrived), nothing is encrypted: the persisted version comes
 /// back unpublished (`epoch` 0) and the share loop publishes it, and any
 /// out-of-band edit, once the key is here (`epochs::needs_republish`).
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn reconcile_on_start(
-    config: &ShareConfig,
+    ctx: &ShareCtx,
     transfer: &Transfer,
     root: &Path,
-    data_dir: &Path,
-    peer_id_hex: &str,
     key: &KeyRing,
     required: u64,
     cache: &mut BlobCache,
 ) -> Result<Option<ShareState>> {
+    let (config, data_dir, peer_id_hex) = (
+        &ctx.config,
+        ctx.data_dir.as_path(),
+        ctx.peer_id_hex.as_str(),
+    );
     let persisted = share_state::load(data_dir, &config.id)?;
     if !has_content(root)? {
         if persisted.is_some() {
@@ -197,18 +199,20 @@ pub(super) enum Published {
 /// current version again if it is encrypted under an older key epoch than
 /// the keyring's (after a rotation). Nothing is encrypted while the
 /// keyring is below `required`.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn publish_current(
-    config: &ShareConfig,
+    ctx: &ShareCtx,
     transfer: &Transfer,
     root: &Path,
-    data_dir: &Path,
-    peer_id_hex: &str,
     key: &KeyRing,
     required: u64,
     current: Option<&ShareState>,
     cache: &mut BlobCache,
 ) -> Result<Published> {
+    let (config, data_dir, peer_id_hex) = (
+        &ctx.config,
+        ctx.data_dir.as_path(),
+        ctx.peer_id_hex.as_str(),
+    );
     if !has_content(root)? {
         return Ok(Published::Unchanged);
     }

@@ -54,18 +54,20 @@ pub(super) struct ContentTopic {
 /// current members' interest in it, so gossip knows whom to join, and
 /// start reading it. The revoked are not members, so they are never
 /// registered; they can't derive the topic either.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn join_content(
     gossip: &Gossip,
     address_book: &AddressBook,
-    data_dir: &Path,
-    config: &ShareConfig,
+    ctx: &ShareCtx,
     auth_state: &AuthState,
-    me_hex: &str,
     epoch: u64,
     key: &crypto::Key,
     tx: &mpsc::Sender<HeardMsg>,
 ) -> Result<ContentTopic> {
+    let (config, data_dir, me_hex) = (
+        &ctx.config,
+        ctx.data_dir.as_path(),
+        ctx.peer_id_hex.as_str(),
+    );
     let topic = Topic::from(topics::content_topic(&config.topic, key).0);
     let group_id = auth::group_id_for(&config.id);
     seed_address_book(

@@ -28,6 +28,25 @@ impl Drop for TmpDir {
     }
 }
 
+/// The share context a running share would have, from the pieces the
+/// tests keep hold of (the keyring is shared, not copied).
+fn ctx(
+    config: &ShareConfig,
+    data_dir: &Path,
+    identity: &SigningKey,
+    key: &Arc<RwLock<KeyRing>>,
+) -> ShareCtx {
+    ShareCtx {
+        config: config.clone(),
+        data_dir: data_dir.to_path_buf(),
+        identity: identity.clone(),
+        key: key.clone(),
+        peer_id_hex: identity.verifying_key().to_hex(),
+        group_id: group_id_for(&config.id),
+        me: me_of(identity),
+    }
+}
+
 fn me_of(k: &SigningKey) -> MemberId {
     MemberId(*k.verifying_key().as_bytes())
 }
@@ -69,10 +88,7 @@ async fn invite_handler_appends_op_and_returns_ticket() {
     let (td, config, identity, mut auth_state, key) = bootstrap("invite-1");
     let bob = SigningKey::generate();
     let ticket = handle_invite(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &mut auth_state,
         me_of(&bob),
         AuthRole::Writer,
@@ -97,10 +113,7 @@ async fn revoke_handler_rotates_keyring_and_writes_pending() {
     let bob = SigningKey::generate();
     // First add bob.
     handle_invite(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &mut auth_state,
         me_of(&bob),
         AuthRole::Writer,
@@ -113,10 +126,7 @@ async fn revoke_handler_rotates_keyring_and_writes_pending() {
 
     let mut pending = Vec::new();
     let new_epoch = handle_revoke(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &mut auth_state,
         &mut pending,
         me_of(&bob),
@@ -570,10 +580,7 @@ async fn rotate_key_handler_appends_epoch_and_sends_it_to_the_members() {
     let (td, config, identity, mut auth_state, key) = bootstrap("rotate-1");
     let bob = SigningKey::generate();
     handle_invite(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &mut auth_state,
         me_of(&bob),
         AuthRole::Reader,
@@ -586,10 +593,7 @@ async fn rotate_key_handler_appends_epoch_and_sends_it_to_the_members() {
     assert_eq!(key.read().await.current_epoch(), 1);
     let mut pending = Vec::new();
     let new_epoch = handle_rotate_key(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &auth_state,
         &mut pending,
         0,
@@ -625,10 +629,7 @@ async fn only_owners_rotate() {
         .add_member(&identity, group, me_of(&bob), AuthRole::Writer)
         .unwrap();
     let err = handle_rotate_key(
-        &config,
-        td.path(),
-        &bob,
-        &key,
+        &ctx(&config, td.path(), &bob, &key),
         &auth_state,
         &mut Vec::new(),
         0,
@@ -665,10 +666,7 @@ async fn an_owner_behind_on_keys_refuses_to_mint_or_invite() {
     let ops_before = auth_state.ops().len();
 
     let err = handle_revoke(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &mut auth_state,
         &mut Vec::new(),
         me_of(&carol),
@@ -687,10 +685,7 @@ async fn an_owner_behind_on_keys_refuses_to_mint_or_invite() {
     assert_eq!(key.read().await.current_epoch(), 1);
 
     let err = handle_invite(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &mut auth_state,
         me_of(&dave),
         AuthRole::Writer,
@@ -707,10 +702,7 @@ async fn an_owner_behind_on_keys_refuses_to_mint_or_invite() {
     // A rotation to epoch 2 is allowed: it is what heals a fork, and
     // here it gives this node the epoch the removal requires.
     let epoch = handle_rotate_key(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &auth_state,
         &mut Vec::new(),
         0,
@@ -720,10 +712,7 @@ async fn an_owner_behind_on_keys_refuses_to_mint_or_invite() {
     assert_eq!(epoch, 2);
     // A fork floor of 4 still refuses a revocation from epoch 2.
     assert!(handle_revoke(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &mut auth_state,
         &mut Vec::new(),
         me_of(&carol),
@@ -757,10 +746,7 @@ async fn an_owner_rotates_once_a_member_leaves() {
 
     let mut pending = Vec::new();
     let epoch = auto_rotate(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &auth_state,
         &mut pending,
     )
@@ -794,10 +780,7 @@ async fn an_owner_rotates_once_a_member_leaves() {
         AutoRotate::Now
     );
     let epoch = auto_rotate(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &auth_state,
         &mut pending,
     )
@@ -889,10 +872,7 @@ async fn no_auto_rotation_for_a_revocation() {
     let me = me_of(&identity);
 
     let epoch = handle_revoke(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &mut auth_state,
         &mut Vec::new(),
         me_of(&writer),
@@ -927,10 +907,7 @@ async fn revoking_yourself_points_to_share_leave() {
     let owner2 = SigningKey::generate();
     add(&mut auth_state, &identity, group, &owner2, AuthRole::Owner);
     let err = handle_revoke(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &mut auth_state,
         &mut Vec::new(),
         me_of(&identity),
@@ -1132,10 +1109,7 @@ async fn a_batch_removal_rotates_once_for_the_members_that_remain() {
 
     let mut pending = Vec::new();
     let epoch = remove_members_live(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &mut auth_state,
         &mut pending,
         &[me_of(&r2), me_of(&r1), me_of(&r1)],
@@ -1292,10 +1266,7 @@ async fn no_batch_removal_while_a_rotation_is_in_flight() {
     let ops = auth_state.ops().len();
     let mut pending = Vec::new();
     assert!(remove_members_live(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &mut auth_state,
         &mut pending,
         &[me_of(&writer)],
@@ -1310,10 +1281,7 @@ async fn no_batch_removal_while_a_rotation_is_in_flight() {
     // The leave's rotation runs; now a batch may go, and it mints only
     // its own epoch.
     auto_rotate(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &auth_state,
         &mut pending,
     )
@@ -1321,10 +1289,7 @@ async fn no_batch_removal_while_a_rotation_is_in_flight() {
     .unwrap();
     assert_eq!(key.read().await.current_epoch(), 2);
     let epoch = remove_members_live(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &mut auth_state,
         &mut pending,
         &[me_of(&writer)],
@@ -1383,10 +1348,7 @@ async fn prune_refuses_a_member_that_is_not_idle() {
     let mut pending = Vec::new();
     let limit = 30 * settings::DAY;
     let err = handle_prune(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &mut auth_state,
         &mut pending,
         &seen,
@@ -1401,10 +1363,7 @@ async fn prune_refuses_a_member_that_is_not_idle() {
     assert!(err.contains("not idle"), "{err}");
     assert!(auth_state.is_member(group, me_of(&gone)), "nothing removed");
     let epoch = handle_prune(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &mut auth_state,
         &mut pending,
         &seen,
@@ -1522,10 +1481,7 @@ async fn a_fast_clock_owner_removes_nobody() {
         now: fast,
     };
     let err = handle_prune(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &mut auth_state,
         &mut pending,
         &seen,
@@ -1545,10 +1501,7 @@ async fn a_fast_clock_owner_removes_nobody() {
     assert!(pending.is_empty());
     // So does a clock it can't check.
     let err = handle_prune(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &mut auth_state,
         &mut pending,
         &seen,
@@ -1591,10 +1544,7 @@ async fn a_fast_clock_owner_removes_nobody() {
 
     // share-prune --yes --ignore-clock goes ahead on the local clock.
     let epoch = handle_prune(
-        &config,
-        td.path(),
-        &identity,
-        &key,
+        &ctx(&config, td.path(), &identity, &key),
         &mut auth_state,
         &mut pending,
         &seen,

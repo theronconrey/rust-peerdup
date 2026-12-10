@@ -6,45 +6,17 @@ use super::*;
 /// Receive-side handler for `ShareMsg::KeyRotation`. Verifies, decrypts,
 /// installs the new epoch key, then drains any buffered out-of-order
 /// rotations whose dependencies are now satisfied.
-// Each argument is a separate piece of per-share state owned by the share
-// loop; bundling them into a struct would only move the list.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_key_rotation(
     rotation: SignedRotation,
+    ctx: &ShareCtx,
     auth_state: &AuthState,
-    group_id: MemberId,
-    identity: &SigningKey,
-    key: &Arc<RwLock<KeyRing>>,
     rotation_buffer: &mut Vec<SignedRotation>,
-    data_dir: &Path,
-    share_id: &str,
     epoch_floor: &mut u64,
 ) -> Result<()> {
-    match try_install_rotation(
-        &rotation,
-        auth_state,
-        group_id,
-        identity,
-        key,
-        data_dir,
-        share_id,
-        epoch_floor,
-    )
-    .await?
-    {
+    match try_install_rotation(&rotation, ctx, auth_state, epoch_floor).await? {
         AppliedOrBuffered::Applied => {
             // Drain buffered rotations whose epochs are now installable.
-            drain_rotation_buffer(
-                auth_state,
-                group_id,
-                identity,
-                key,
-                rotation_buffer,
-                data_dir,
-                share_id,
-                epoch_floor,
-            )
-            .await;
+            drain_rotation_buffer(ctx, auth_state, rotation_buffer, epoch_floor).await;
         }
         AppliedOrBuffered::Idempotent | AppliedOrBuffered::Stale => {}
         AppliedOrBuffered::Buffered => {
@@ -61,17 +33,14 @@ pub(super) enum AppliedOrBuffered {
     Buffered,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn try_install_rotation(
     rotation: &SignedRotation,
+    ctx: &ShareCtx,
     auth_state: &AuthState,
-    group_id: MemberId,
-    identity: &SigningKey,
-    key: &Arc<RwLock<KeyRing>>,
-    data_dir: &Path,
-    share_id: &str,
     epoch_floor: &mut u64,
 ) -> Result<AppliedOrBuffered> {
+    let (config, data_dir, identity, key) = ctx.parts();
+    let (group_id, share_id) = (ctx.group_id, config.id.as_str());
     match rotation::verify_and_decrypt(rotation, auth_state, group_id, identity) {
         VerifyOutcome::OkForUs(new_key) => {
             let outcome = crypto::install_epoch_key(data_dir, share_id, rotation.epoch, &new_key)
@@ -156,17 +125,13 @@ pub(super) async fn try_install_rotation(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn drain_rotation_buffer(
+    ctx: &ShareCtx,
     auth_state: &AuthState,
-    group_id: MemberId,
-    identity: &SigningKey,
-    key: &Arc<RwLock<KeyRing>>,
     rotation_buffer: &mut Vec<SignedRotation>,
-    data_dir: &Path,
-    share_id: &str,
     epoch_floor: &mut u64,
 ) {
+    let share_id = ctx.config.id.as_str();
     loop {
         if rotation_buffer.is_empty() {
             return;
@@ -175,18 +140,7 @@ pub(super) async fn drain_rotation_buffer(
         // remove it and try the next; if it gaps again, leave it and stop.
         rotation_buffer.sort_by_key(|r| r.epoch);
         let candidate = rotation_buffer.remove(0);
-        match try_install_rotation(
-            &candidate,
-            auth_state,
-            group_id,
-            identity,
-            key,
-            data_dir,
-            share_id,
-            epoch_floor,
-        )
-        .await
-        {
+        match try_install_rotation(&candidate, ctx, auth_state, epoch_floor).await {
             Ok(AppliedOrBuffered::Applied)
             | Ok(AppliedOrBuffered::Idempotent)
             | Ok(AppliedOrBuffered::Stale) => continue,
