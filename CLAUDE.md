@@ -62,7 +62,17 @@ them; README.md, "Layout"). Every file starts with `use super::*;` and
 `mod.rs` re-exports them all, so an item is `daemon::name` whichever file
 it is in, and the notes name it that way. Items are `pub(super)`: visible
 to the rest of `daemon`, not outside it. Put a new item in the file whose
-job it is; don't grow `sync_loop`, which is already too long.
+job it is.
+
+The share loop (`sync.rs`) is `sync_loop`, which sets a share up and then
+only waits for events, and `ShareLoop`, which holds everything the loop
+knows and has one method per event (`ShareLoop::on_announce`,
+`ShareLoop::on_fetch_done`, `ShareLoop::housekeeping` before each wait, and
+so on). New state is a field of `ShareLoop`; a new kind of event is a new
+method and one line in the `select!`. Keep the handlers from growing: a
+decision that needs no I/O belongs in a plain function that takes what it
+needs and returns what to do (`judge`, `auto_rotation`, `idle::may_enforce`
+are the pattern), where a test can call it without a running daemon.
 
 ## Behaviors worth knowing
 
@@ -109,7 +119,7 @@ and clocks are only compared within one. An Owner starts the next with
 `share-reset-clocks` when a share's clocks have been driven to their
 limit (`clockgen.rs`; INTEGRATION_NOTES.md, "Clock generations"). If you
 add a path that takes in a remote clock, keep the generation check that
-the announce handler in `daemon::sync_loop` does, or an old generation's
+the announce handler (`ShareLoop::on_announce`) does, or an old generation's
 entries come back into the new clock.
 
 ### Encryption keys never delete

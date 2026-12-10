@@ -1376,7 +1376,7 @@ days; `30d`, `12w`, `6m` = 180 days, `1y`). Members no one has seen for
 longer are removed by an Owner's daemon and the key rotates.
 `share-prune <id> --idle <dur> [--yes]` does the same by hand, with or
 without a timeout. Files: `src/lastseen.rs`, `src/settings.rs`,
-`src/idle.rs`; the share loop wires them up (`daemon::sync_loop`).
+`src/idle.rs`; the share loop wires them up (`ShareLoop::on_idle_tick`).
 
 **Last seen.** A node records, per share and per member, the last time it
 saw that member's signed activity:
