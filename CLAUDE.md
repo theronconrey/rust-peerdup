@@ -55,6 +55,15 @@ See [`README.md`](README.md) for the user-facing rationale.
 3. **[`README.md`](README.md)** — current phase status table, build/run
    instructions.
 
+## Where the daemon's code is
+
+`src/daemon/` is one module in several files, split by job (`mod.rs` lists
+them; README.md, "Layout"). Every file starts with `use super::*;` and
+`mod.rs` re-exports them all, so an item is `daemon::name` whichever file
+it is in, and the notes name it that way. Items are `pub(super)`: visible
+to the rest of `daemon`, not outside it. Put a new item in the file whose
+job it is; don't grow `sync_loop`, which is already too long.
+
 ## Behaviors worth knowing
 
 ### Versions are compared by `version_hash`

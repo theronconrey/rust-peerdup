@@ -244,7 +244,17 @@ churn — the container test rig depends on this.
 ```
 src/
 ├── main.rs           CLI: parsing, dispatch
-├── daemon.rs         DaemonRuntime, per-share sync_loop, JoinSet, ShareCommand dispatch
+├── daemon/           The running daemon; everything in it is reached as daemon::name
+│   ├── mod.rs        DaemonRuntime, serve, start and stop, one task per share
+│   ├── sync.rs       The per-share sync_loop
+│   ├── versions.rs   A share's version state; judging a remote version
+│   ├── fetch.rs      Fetching a version and committing it into the share root
+│   ├── gossip.rs     Reading a share's topics, publishing to them
+│   ├── keys.rs       Taking in key rotations
+│   ├── membership.rs Applying membership ops, removals, the rotation after
+│   ├── commands.rs   ShareCommand: what the CLI and D-Bus ask a running share
+│   ├── leave.rs      Leaving a share; the tombstone
+│   └── tests.rs      Unit tests for all of the above
 ├── wire.rs           Gossip wire format v4: versioned bincode envelope, chunking
 ├── ipc.rs            org.peerdup.Daemon1 D-Bus interface (Phase 7)
 ├── client.rs         Thin DaemonClient wrapping zbus::Proxy (Phase 7)

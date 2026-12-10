@@ -11,7 +11,8 @@
 # What it checks, per `token` outside code fences:
 #   1. paths (`src/x.rs`, `tests/y.sh`, `.github/...`, `FOO.md`, bare
 #      `x.rs`): the file or directory exists;
-#   2. `module::name` where src/module.rs exists: `name` occurs in it;
+#   2. `module::name` where src/module.rs or src/module/ exists: `name`
+#      occurs in it;
 #   3. `Type::name` where Type is defined in src/: `name` occurs in src/;
 #   4. SCREAMING_SNAKE constants: the name occurs in the tree.
 # Names of other crates' items are not checked (rule 3 only fires for
@@ -81,7 +82,9 @@ check_token() {
         return 0
     fi
     if [[ "$t" =~ ^[a-z][a-z0-9_]*\.rs$ ]]; then
-        [ -e "src/$t" ] || report "$file" "$line" "$tok" "no src/$t"
+        # A module may be a directory (src/daemon/): its files count too.
+        [ -e "src/$t" ] || compgen -G "src/*/$t" >/dev/null \
+            || report "$file" "$line" "$tok" "no src/$t"
         return 0
     fi
     # `file.rs:123` or `file.rs:10-20` pins a line in a file that isn't ours
@@ -91,7 +94,11 @@ check_token() {
     if [[ "$t" =~ ^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)+$ ]]; then
         local head="${t%%::*}" rest="${t#*::}"
         local last="${t##*::}"
-        if [ -f "src/$head.rs" ]; then
+        # A module is src/head.rs or the directory src/head/.
+        local where=""
+        [ -f "src/$head.rs" ] && where="src/$head.rs"
+        [ -d "src/$head" ] && where="src/$head"
+        if [ -n "$where" ]; then
             local seg
             local IFS_SAVE="$IFS"
             IFS=':'
@@ -100,8 +107,8 @@ check_token() {
             IFS="$IFS_SAVE"
             for seg in "$@"; do
                 [ -n "$seg" ] || continue
-                grep -qw -- "$seg" "src/$head.rs" \
-                    || { report "$file" "$line" "$tok" "\`$seg\` is not in src/$head.rs"; break; }
+                grep -rqw -- "$seg" "$where" \
+                    || { report "$file" "$line" "$tok" "\`$seg\` is not in $where"; break; }
             done
             return 0
         fi
