@@ -74,19 +74,16 @@ pub(super) enum AfterCommand {
 }
 
 /// Dispatch a `ShareCommand` against the share-loop's owned state.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_share_command(
     cmd: ShareCommand,
     access: &Access,
-    config: &ShareConfig,
-    data_dir: &Path,
-    identity: &SigningKey,
-    key: &Arc<RwLock<KeyRing>>,
+    ctx: &ShareCtx,
     auth_state: &mut AuthState,
     pending_rotations: &mut Vec<SignedRotation>,
     epoch_floor: u64,
     idle_state: &mut IdleState,
 ) -> AfterCommand {
+    let (config, data_dir, identity, _) = ctx.parts();
     match cmd {
         ShareCommand::Invite {
             invitee,
@@ -95,10 +92,7 @@ pub(super) async fn handle_share_command(
             reply,
         } => {
             let result = handle_invite(
-                config,
-                data_dir,
-                identity,
-                key,
+                ctx,
                 auth_state,
                 invitee,
                 auth_role,
@@ -154,10 +148,7 @@ pub(super) async fn handle_share_command(
             let me = MemberId(*identity.verifying_key().as_bytes());
             let clock = idle_state.clock_estimate(auth_state, group_id, me);
             let result = handle_prune(
-                config,
-                data_dir,
-                identity,
-                key,
+                ctx,
                 auth_state,
                 pending_rotations,
                 &idle_state.seen,
@@ -175,31 +166,13 @@ pub(super) async fn handle_share_command(
             AfterCommand::Continue
         }
         ShareCommand::Revoke { target, reply } => {
-            let result = handle_revoke(
-                config,
-                data_dir,
-                identity,
-                key,
-                auth_state,
-                pending_rotations,
-                target,
-                epoch_floor,
-            )
-            .await;
+            let result =
+                handle_revoke(ctx, auth_state, pending_rotations, target, epoch_floor).await;
             let _ = reply.send(result);
             AfterCommand::Continue
         }
         ShareCommand::RotateKey { reply } => {
-            let result = handle_rotate_key(
-                config,
-                data_dir,
-                identity,
-                key,
-                auth_state,
-                pending_rotations,
-                epoch_floor,
-            )
-            .await;
+            let result = handle_rotate_key(ctx, auth_state, pending_rotations, epoch_floor).await;
             let _ = reply.send(result);
             AfterCommand::Continue
         }
@@ -281,12 +254,8 @@ pub(super) fn reply_while_leaving(cmd: ShareCommand, share_id: &str) -> bool {
     false
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_invite(
-    config: &ShareConfig,
-    data_dir: &Path,
-    identity: &SigningKey,
-    key: &Arc<RwLock<KeyRing>>,
+    ctx: &ShareCtx,
     auth_state: &mut AuthState,
     invitee: MemberId,
     auth_role: AuthRole,
@@ -294,6 +263,7 @@ pub(super) async fn handle_invite(
     epoch_floor: u64,
     share_settings: &mut Option<SignedSettings>,
 ) -> Result<String> {
+    let (config, data_dir, identity, key) = ctx.parts();
     suggested_role.ensure_encrypted()?;
     let group_id = auth::group_id_for(&config.id);
     if auth_state.is_empty() {
@@ -345,17 +315,14 @@ pub(super) async fn handle_invite(
     ticket.encode()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_revoke(
-    config: &ShareConfig,
-    data_dir: &Path,
-    identity: &SigningKey,
-    key: &Arc<RwLock<KeyRing>>,
+    ctx: &ShareCtx,
     auth_state: &mut AuthState,
     pending_rotations: &mut Vec<SignedRotation>,
     target: MemberId,
     epoch_floor: u64,
 ) -> Result<u64> {
+    let (config, data_dir, identity, key) = ctx.parts();
     let group_id = auth::group_id_for(&config.id);
     if auth_state.is_empty() {
         return Err(anyhow!("share {} has no auth state on disk", config.id));
@@ -409,14 +376,12 @@ pub(super) async fn handle_revoke(
 /// current version under it (it does that whenever the keyring advances)
 /// no other member could read the share.
 pub(super) async fn handle_rotate_key(
-    config: &ShareConfig,
-    data_dir: &Path,
-    identity: &SigningKey,
-    key: &Arc<RwLock<KeyRing>>,
+    ctx: &ShareCtx,
     auth_state: &AuthState,
     pending_rotations: &mut Vec<SignedRotation>,
     epoch_floor: u64,
 ) -> Result<u64> {
+    let (config, data_dir, identity, key) = ctx.parts();
     let group_id = auth::group_id_for(&config.id);
     auth_state.require_owner(group_id, identity)?;
     epochs::check_mint(
@@ -453,10 +418,7 @@ pub(super) struct PruneClock {
 /// member must be idle by both clocks.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_prune(
-    config: &ShareConfig,
-    data_dir: &Path,
-    identity: &SigningKey,
-    key: &Arc<RwLock<KeyRing>>,
+    ctx: &ShareCtx,
     auth_state: &mut AuthState,
     pending_rotations: &mut Vec<SignedRotation>,
     seen: &LastSeen,
@@ -465,6 +427,7 @@ pub(super) async fn handle_prune(
     clock: PruneClock,
     epoch_floor: u64,
 ) -> Result<u64> {
+    let (config, _, identity, _) = ctx.parts();
     let group_id = auth::group_id_for(&config.id);
     auth_state.require_owner(group_id, identity)?;
     let me = MemberId(*identity.verifying_key().as_bytes());
@@ -511,17 +474,8 @@ pub(super) async fn handle_prune(
             ));
         }
     }
-    let epoch = remove_members_live(
-        config,
-        data_dir,
-        identity,
-        key,
-        auth_state,
-        pending_rotations,
-        members,
-        epoch_floor,
-    )
-    .await?;
+    let epoch =
+        remove_members_live(ctx, auth_state, pending_rotations, members, epoch_floor).await?;
     for d in due.iter().filter(|d| members.contains(&d.member)) {
         tracing::info!(share_id = %config.id, member = %d.member.to_hex(),
             last_seen = %lastseen::describe_time(d.last_seen), "pruned an idle member");

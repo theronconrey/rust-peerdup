@@ -74,6 +74,11 @@ decision that needs no I/O belongs in a plain function that takes what it
 needs and returns what to do (`judge`, `auto_rotation`, `idle::may_enforce`
 are the pattern), where a test can call it without a running daemon.
 
+What a share is given once and never changes (its config, the data dir,
+this node's key, the keyring handle, and the ids derived from them) is a
+`ShareCtx` in `mod.rs`. A function that needs several of those takes
+`ctx: &ShareCtx`, not each piece; add an argument only for what changes.
+
 ## Behaviors worth knowing
 
 ### Versions are compared by `version_hash`

@@ -90,13 +90,11 @@ pub(super) fn auto_rotation(
 /// before a rotation need several epochs: keys are installed in order.
 /// Returns the new epoch.
 pub(super) async fn auto_rotate(
-    config: &ShareConfig,
-    data_dir: &Path,
-    identity: &SigningKey,
-    key: &Arc<RwLock<KeyRing>>,
+    ctx: &ShareCtx,
     auth_state: &AuthState,
     pending_rotations: &mut Vec<SignedRotation>,
 ) -> Result<u64> {
+    let (config, data_dir, identity, key) = ctx.parts();
     let group_id = auth::group_id_for(&config.id);
     let me = MemberId(*identity.verifying_key().as_bytes());
     let mut others = member_ids(auth_state, group_id);
@@ -223,17 +221,14 @@ pub fn remove_members(
 
 /// `remove_members` from the share loop: the in-memory keyring and the
 /// rotation queue follow what it wrote.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn remove_members_live(
-    config: &ShareConfig,
-    data_dir: &Path,
-    identity: &SigningKey,
-    key: &Arc<RwLock<KeyRing>>,
+    ctx: &ShareCtx,
     auth_state: &mut AuthState,
     pending_rotations: &mut Vec<SignedRotation>,
     targets: &[MemberId],
     epoch_floor: u64,
 ) -> Result<u64> {
+    let (config, data_dir, identity, key) = ctx.parts();
     let current = key.read().await.current_epoch();
     let result = remove_members(
         data_dir,
