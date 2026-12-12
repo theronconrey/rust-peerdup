@@ -80,8 +80,10 @@ knows and has one method per event (`ShareLoop::on_announce`,
 so on). New state is a field of `ShareLoop`; a new kind of event is a new
 method and one line in the `select!`. Keep the handlers from growing: a
 decision that needs no I/O belongs in a plain function that takes what it
-needs and returns what to do (`judge`, `auto_rotation`, `idle::may_enforce`
-are the pattern), where a test can call it without a running daemon.
+needs and returns what to do, where a test can call it without a running
+daemon. `announce_action` is the model: it returns an `AnnounceAction` and
+`ShareLoop::on_announce` only carries that out (`judge`, `fetch_waiting`,
+`auto_rotation` and `idle::may_enforce` are others).
 
 What a share is given once and never changes (its config, the data dir,
 this node's key, the keyring handle, and the ids derived from them) is a

@@ -1589,3 +1589,134 @@ fn last_writer_wins_picks_exactly_one_side() {
         }
     }
 }
+
+#[test]
+fn an_announce_is_decided_from_what_the_share_knows() {
+    let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+    let none = HashSet::new();
+    let mut ours = state(files(&[("a.txt", b"v1")]), FileMap::new());
+    ours.clock.increment(&a);
+    let decide = |state: Option<&ShareState>, remote: &RemoteVersion| {
+        announce_action("s", state, remote, 0, &none, false, None)
+    };
+
+    // Nothing here yet: whatever is announced is worth fetching.
+    assert_eq!(decide(None, &remote()), AnnounceAction::Fetch);
+
+    // Another clock generation, older or newer, is not compared at all.
+    assert_eq!(
+        announce_action("s", Some(&ours), &remote(), 1, &none, false, None),
+        AnnounceAction::OtherGeneration
+    );
+    let mut ahead = remote();
+    ahead.clock = VectorClock::in_generation(2);
+    ahead.clock.increment(&b);
+    assert_eq!(decide(Some(&ours), &ahead), AnnounceAction::OtherGeneration);
+
+    // A version refused for its key epoch stays refused when re-announced.
+    let refused = HashSet::from([remote().manifest]);
+    assert_eq!(
+        announce_action("s", Some(&ours), &remote(), 0, &refused, false, None),
+        AnnounceAction::Refused
+    );
+
+    // Exactly our version: the member has it, and our files become the
+    // base once.
+    let mut same = remote();
+    same.clock = ours.clock.clone();
+    same.version_hash = ours.version_hash.clone();
+    assert_eq!(
+        decide(Some(&ours), &same),
+        AnnounceAction::Confirms { new_base: true }
+    );
+    let mut settled = ours.clone();
+    settled.base = settled.manifest.clone();
+    assert_eq!(
+        decide(Some(&settled), &same),
+        AnnounceAction::Confirms { new_base: false }
+    );
+
+    // Our files under a clock ours doesn't cover: nothing to fetch.
+    let mut after_reset = remote();
+    after_reset.version_hash = ours.version_hash.clone();
+    assert_eq!(
+        ours.clock.compare(&after_reset.clock),
+        ClockOrdering::Concurrent
+    );
+    assert_eq!(decide(Some(&ours), &after_reset), AnnounceAction::SameFiles);
+
+    // Older than ours: nothing to do.
+    let mut older = remote();
+    older.clock = VectorClock::new();
+    assert_eq!(decide(Some(&ours), &older), AnnounceAction::Keep);
+
+    // Concurrent with other files: last writer wins. On equal times the
+    // larger version hash wins, and ours ("cc…") is larger than "bb…".
+    let concurrent = remote();
+    assert_eq!(decide(Some(&ours), &concurrent), AnnounceAction::Keep);
+    let mut later = remote();
+    later.timestamp = at() + chrono::TimeDelta::seconds(1);
+    assert_eq!(decide(Some(&ours), &later), AnnounceAction::Fetch);
+
+    // Newer than ours: fetch it, or, while a fetch runs, let it wait.
+    let mut newer = remote();
+    newer.clock = ours.clock.clone();
+    newer.clock.increment(&b);
+    assert_eq!(decide(Some(&ours), &newer), AnnounceAction::Fetch);
+    assert_eq!(
+        announce_action("s", Some(&ours), &newer, 0, &none, true, None),
+        AnnounceAction::Queue
+    );
+    // What waits is replaced by anything that isn't older than it.
+    let mut newest = newer.clone();
+    newest.clock.increment(&b);
+    assert_eq!(
+        announce_action("s", Some(&ours), &newest, 0, &none, true, Some(&newer)),
+        AnnounceAction::Queue
+    );
+    assert_eq!(
+        announce_action("s", Some(&ours), &newer, 0, &none, true, Some(&newest)),
+        AnnounceAction::Superseded
+    );
+    assert_eq!(
+        announce_action("s", Some(&ours), &newer, 0, &none, true, Some(&newer)),
+        AnnounceAction::Queue
+    );
+}
+
+#[test]
+fn what_waited_behind_a_fetch_is_fetched_only_if_still_wanted() {
+    let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+    let none = HashSet::new();
+    let mut ours = state(files(&[("a.txt", b"v1")]), FileMap::new());
+    ours.clock.increment(&a);
+    let mut newer = remote();
+    newer.clock = ours.clock.clone();
+    newer.clock.increment(&b);
+
+    assert!(fetch_waiting("s", Some(&ours), &newer, 0, &none));
+    // The share's clocks were reset while it waited.
+    assert!(!fetch_waiting("s", Some(&ours), &newer, 1, &none));
+    // It was refused for its key epoch meanwhile.
+    let refused = HashSet::from([newer.manifest.clone()]);
+    assert!(!fetch_waiting("s", Some(&ours), &newer, 0, &refused));
+    // The fetch that just ended brought the same version.
+    let mut caught_up = ours.clone();
+    caught_up.clock = newer.clock.clone();
+    assert!(!fetch_waiting("s", Some(&caught_up), &newer, 0, &none));
+}
+
+#[test]
+fn the_memo_of_refused_versions_is_bounded() {
+    let mut memo = HashSet::new();
+    for i in 0..REFUSED_MEMO_CAP {
+        remember_refused(&mut memo, &format!("manifest {i}"));
+    }
+    assert_eq!(memo.len(), REFUSED_MEMO_CAP);
+    // Full: it starts over with the newest.
+    remember_refused(&mut memo, "one more");
+    assert_eq!(memo.len(), 1);
+    assert!(memo.contains("one more"));
+    remember_refused(&mut memo, "one more");
+    assert_eq!(memo.len(), 1);
+}
