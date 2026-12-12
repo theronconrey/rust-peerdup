@@ -124,10 +124,7 @@ rust-peerdup whoami
 
 # 2. On A: create a share and invite B.
 rust-peerdup share-add --name mydemo --path ~/Sync/mydemo --role sync
-#   --name is only a label; the share's id and gossip topic come from a
-#   random secret, which the invite carries. (--topic still works.)
-SHARE_ID=$(rust-peerdup share-list | tail -1 | awk '{print $1}')
-rust-peerdup share-invite "$SHARE_ID" <B-pubkey-hex> --auth-role writer
+rust-peerdup share-invite mydemo <B-pubkey-hex> --auth-role writer
 #   prints the ticket string. Send it to B over a secure channel.
 
 # 3. On B: consume the ticket. "-" reads it from stdin (paste, then
@@ -140,6 +137,16 @@ journalctl --user -u rust-peerdup -f  # watch sync events live
 ```
 
 Edits in either share root propagate within ~1–2 seconds.
+
+Every command that takes a share takes its name (`share-members mydemo`).
+The name is a label for people: the share's id and gossip topic come from
+a random secret, which the invite carries, so two machines can each have
+a different share called `photos`. On one machine a name means one share:
+`share-add` refuses a name already in use there, and so does `share-join`,
+which takes `--name` to call the share something else on this machine.
+Where a name won't do (two older shares with the same one, or a name cut
+short by `share-list`), use the id from `share-list`, or the first few
+characters of it.
 
 Invites are ticket format v4; tickets from older builds are refused.
 A share made before random topics keeps working with its old id and

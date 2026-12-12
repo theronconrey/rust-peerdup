@@ -12,7 +12,7 @@
 #   2. Calling `rust-peerdup whoami` succeeds, and after the call the bus
 #      has activated the daemon — its name appears on `busctl --user list`
 #      and a `rust-peerdup ... serve` process is alive.
-#   3. `busctl --user introspect` exposes all 10 methods.
+#   3. `busctl --user introspect` exposes the methods.
 #   4. `share-add` / `share-list` round-trip works via D-Bus.
 #   5. Stopping the daemon and re-calling `share-list` re-activates it
 #      and the previously added share is still there.
@@ -147,7 +147,7 @@ ok "daemon process is alive"
 INTROSPECT=$(busctl --user introspect "${DBUS_NAME}" /org/peerdup/Daemon1 2>&1) \
     || fail "introspect failed: $INTROSPECT"
 
-for method in Whoami ShareList ShareAdd ShareJoin ShareInvite ShareRevoke \
+for method in Whoami ShareList ShareAdd ShareJoin ShareJoinAs ShareInvite ShareRevoke \
               ShareMembers SharePeers ShareRotateKey ShareResetClocks ShareRemove \
               ShareSet ShareIdleTimeout ShareActivity SharePrune \
               ShareClock SharePruneIgnoringClock; do
@@ -170,7 +170,7 @@ ok "share-add succeeded"
 
 LIST_OUT=$("$BIN" share-list)
 echo "$LIST_OUT" | grep -q "$TOPIC" || { echo "$LIST_OUT"; fail "share-list output missing $TOPIC"; }
-SHARE_ID=$(echo "$LIST_OUT" | tail -1 | awk '{print $1}')
+SHARE_ID=$(echo "$LIST_OUT" | tail -1 | awk '{print $2}')
 [ -n "$SHARE_ID" ] || fail "could not extract share id from share-list"
 ok "share-list shows the new share: $SHARE_ID"
 

@@ -17,6 +17,7 @@
 use crate::auth::{self, MemberId};
 use crate::daemon::{spawn_share_task, DaemonRuntime, ShareCommand};
 use crate::share::{self, ShareConfig, ShareRole};
+use crate::sharename;
 use crate::{identity, share_state};
 use anyhow::Context;
 use std::path::PathBuf;
@@ -134,6 +135,12 @@ impl Daemon1Iface {
                 "share {share_id} is already configured"
             )));
         }
+        sharename::refuse_taken(
+            &config.name,
+            &sharename::of_configs(&configs),
+            sharename::ADD_ANOTHER,
+        )
+        .map_err(|e| fdo_err(anyhow::anyhow!(e)))?;
 
         // Bootstrap auth group with us as Owner. Auth log first,
         // share.json last.
@@ -156,52 +163,20 @@ impl Daemon1Iface {
 
     /// Consume an invitation ticket: register the share locally, import
     /// its keyring and auth log, spawn the share task. Returns the share
-    /// id from the ticket.
+    /// id from the ticket. The share keeps the name in the ticket.
     async fn share_join(&self, ticket: &str, path: &str) -> zbus::fdo::Result<String> {
-        use crate::ticket;
-        // Everything in the ticket is checked before anything is written.
-        let t = ticket::Ticket::decode(ticket).map_err(fdo_err)?;
-        let me = MemberId(*self.rt.identity.verifying_key().as_bytes());
-        let auth_state = t.verified_auth_state(me).map_err(fdo_err)?;
+        self.join(ticket, path, None).await
+    }
 
-        let path = PathBuf::from(path);
-        let path = if path.is_absolute() {
-            path
-        } else {
-            std::env::current_dir()
-                .context("resolving cwd for relative join path")
-                .map_err(fdo_err)?
-                .join(path)
-        };
-
-        let mut shares_guard = self.rt.shares.lock().await;
-        let mut tasks_guard = self.rt.tasks.lock().await;
-
-        // Reject duplicate joins.
-        if shares_guard.contains_key(&t.share_id) {
-            return Err(fdo_err(anyhow::anyhow!(
-                "share {} is already running",
-                t.share_id
-            )));
-        }
-        let configs = share::load_all(&self.rt.data_dir).map_err(fdo_err)?;
-        if configs.iter().any(|c| c.id == t.share_id) {
-            return Err(fdo_err(anyhow::anyhow!(
-                "share {} is already configured locally",
-                t.share_id
-            )));
-        }
-
-        std::fs::create_dir_all(&path).map_err(|e| fdo_err(anyhow::Error::new(e)))?;
-        let cfg =
-            ticket::install_join(&self.rt.data_dir, &t, &auth_state, path).map_err(fdo_err)?;
-
-        let cmd_tx = spawn_share_task(&self.rt, &mut tasks_guard, cfg.clone())
-            .await
-            .map_err(fdo_err)?;
-        shares_guard.insert(t.share_id.clone(), cmd_tx);
-
-        Ok(t.share_id)
+    /// `ShareJoin`, calling the share `name` on this machine.
+    async fn share_join_as(
+        &self,
+        ticket: &str,
+        path: &str,
+        name: &str,
+    ) -> zbus::fdo::Result<String> {
+        share::validate_name(name).map_err(fdo_err)?;
+        self.join(ticket, path, Some(name)).await
     }
 
     /// Author a signed `Add` op for `invitee_pubkey`, append to the local
@@ -494,6 +469,73 @@ impl Daemon1Iface {
 }
 
 impl Daemon1Iface {
+    /// `ShareJoin` and `ShareJoinAs`: everything in the ticket is checked
+    /// before anything is written.
+    async fn join(
+        &self,
+        ticket: &str,
+        path: &str,
+        name: Option<&str>,
+    ) -> zbus::fdo::Result<String> {
+        use crate::ticket;
+        // Everything in the ticket is checked before anything is written.
+        let t = ticket::Ticket::decode(ticket).map_err(fdo_err)?;
+        let me = MemberId(*self.rt.identity.verifying_key().as_bytes());
+        let auth_state = t.verified_auth_state(me).map_err(fdo_err)?;
+
+        let path = PathBuf::from(path);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()
+                .context("resolving cwd for relative join path")
+                .map_err(fdo_err)?
+                .join(path)
+        };
+
+        let mut shares_guard = self.rt.shares.lock().await;
+        let mut tasks_guard = self.rt.tasks.lock().await;
+
+        // Reject duplicate joins.
+        if shares_guard.contains_key(&t.share_id) {
+            return Err(fdo_err(anyhow::anyhow!(
+                "share {} is already running",
+                t.share_id
+            )));
+        }
+        let configs = share::load_all(&self.rt.data_dir).map_err(fdo_err)?;
+        if configs.iter().any(|c| c.id == t.share_id) {
+            return Err(fdo_err(anyhow::anyhow!(
+                "share {} is already configured locally",
+                t.share_id
+            )));
+        }
+        let name = name.unwrap_or(&t.name).to_string();
+        sharename::refuse_taken(
+            &name,
+            &sharename::of_configs(&configs),
+            sharename::JOIN_ANOTHER,
+        )
+        .map_err(|e| fdo_err(anyhow::anyhow!(e)))?;
+
+        std::fs::create_dir_all(&path).map_err(|e| fdo_err(anyhow::Error::new(e)))?;
+        let mut cfg =
+            ticket::install_join(&self.rt.data_dir, &t, &auth_state, path).map_err(fdo_err)?;
+        if cfg.name != name {
+            // The name is this machine's label for the share; nothing
+            // else in what the ticket installed depends on it.
+            cfg.name = name;
+            cfg.save(&self.rt.data_dir).map_err(fdo_err)?;
+        }
+
+        let cmd_tx = spawn_share_task(&self.rt, &mut tasks_guard, cfg.clone())
+            .await
+            .map_err(fdo_err)?;
+        shares_guard.insert(t.share_id.clone(), cmd_tx);
+
+        Ok(t.share_id)
+    }
+
     /// `SharePrune` and `SharePruneIgnoringClock`.
     async fn prune(
         &self,

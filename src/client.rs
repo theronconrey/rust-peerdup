@@ -59,12 +59,27 @@ impl DaemonClient {
             .map_err(map_call_err)
     }
 
-    pub async fn share_join(&self, ticket: &str, path: &Path) -> Result<String> {
+    /// With a `name`, the share is called that on this machine and not
+    /// what the ticket says (`ShareJoinAs`).
+    pub async fn share_join(
+        &self,
+        ticket: &str,
+        path: &Path,
+        name: Option<&str>,
+    ) -> Result<String> {
         let path_str = path.to_string_lossy().into_owned();
-        self.proxy
-            .call("ShareJoin", &(ticket, path_str.as_str()))
-            .await
-            .map_err(map_call_err)
+        match name {
+            None => self
+                .proxy
+                .call("ShareJoin", &(ticket, path_str.as_str()))
+                .await
+                .map_err(map_call_err),
+            Some(name) => self
+                .proxy
+                .call("ShareJoinAs", &(ticket, path_str.as_str(), name))
+                .await
+                .map_err(map_call_err),
+        }
     }
 
     pub async fn share_invite(
