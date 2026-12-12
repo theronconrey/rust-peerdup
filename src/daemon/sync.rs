@@ -1172,77 +1172,67 @@ impl ShareLoop {
                 .seen
                 .observe(signer, ann.timestamp.timestamp(), now);
         }
-        // Clocks are only compared within one generation. An older
-        // one is from a member that hasn't heard of the reset yet
-        // (it gets the record on the next tick); a newer one we
-        // can't check until an Owner's record for it arrives.
-        let clock_gen = clockgen::generation_of(self.clock_reset.as_ref());
-        if ann.clock.generation() != clock_gen {
-            tracing::debug!(share_id = %self.ctx.config.id, provider = %ann.provider,
-                theirs = ann.clock.generation(), ours = clock_gen,
-                "ignoring an announce from another clock generation");
-            return;
-        }
-        if self.refused.contains(&ann.manifest) {
-            tracing::debug!(share_id = %self.ctx.config.id, manifest = %ann.manifest,
-                "ignoring a re-announce of a version refused for its key epoch");
-            return;
-        }
         let Announce {
             manifest,
             provider,
-            version_hash: remote_vhash,
-            clock: remote_clock,
-            timestamp: remote_ts,
+            version_hash,
+            clock,
+            timestamp,
             ..
         } = ann;
-
         let remote = RemoteVersion {
             manifest,
             provider,
-            version_hash: remote_vhash,
-            clock: remote_clock,
-            timestamp: remote_ts,
+            version_hash,
+            clock,
+            timestamp,
         };
-        // A peer announcing our exact version has it: it becomes
-        // the base later concurrent edits are measured against.
-        if let Some(s) = self.state.as_mut() {
-            if s.clock == remote.clock
-                && s.version_hash == remote.version_hash
-                && s.base != s.manifest
-            {
-                s.base = s.manifest.clone();
-                if let Err(e) = persist(&self.ctx.data_dir, &self.ctx.config.id, s) {
-                    tracing::warn!(error = ?e, "could not persist state");
+        let clock_gen = clockgen::generation_of(self.clock_reset.as_ref());
+        let action = announce_action(
+            &self.ctx.config.id,
+            self.state.as_ref(),
+            &remote,
+            clock_gen,
+            &self.refused,
+            self.fetch.is_some(),
+            self.waiting.as_ref(),
+        );
+        match action {
+            AnnounceAction::OtherGeneration => {
+                tracing::debug!(share_id = %self.ctx.config.id, provider = %remote.provider,
+                    theirs = remote.clock.generation(), ours = clock_gen,
+                    "ignoring an announce from another clock generation");
+            }
+            AnnounceAction::Refused => {
+                tracing::debug!(share_id = %self.ctx.config.id, manifest = %remote.manifest,
+                    "ignoring a re-announce of a version refused for its key epoch");
+            }
+            AnnounceAction::Confirms { new_base: true } => {
+                if let Some(s) = self.state.as_mut() {
+                    s.base = s.manifest.clone();
+                    if let Err(e) = persist(&self.ctx.data_dir, &self.ctx.config.id, s) {
+                        tracing::warn!(error = ?e, "could not persist state");
+                    }
                 }
             }
-        }
-        // The same files under a clock ours doesn't cover (after a
-        // reset every member is in that position): nothing to fetch.
-        if let Some(s) = self.state.as_mut() {
-            if merge_same_files(s, &remote) {
-                tracing::info!(share_id = %self.ctx.config.id, provider = %remote.provider, clock = ?s.clock.0,
-                    "a member has the same files as this node: merged its clock, nothing to fetch");
-                if let Err(e) = persist(&self.ctx.data_dir, &self.ctx.config.id, s) {
-                    tracing::warn!(error = ?e, "could not persist state");
-                }
-                return;
-            }
-        }
-        match judge(&self.ctx.config.id, self.state.as_ref(), &remote) {
-            Verdict::Ignore | Verdict::LocalWins => {}
-            Verdict::Fetch { .. } if self.fetch.is_some() => {
-                // One fetch per share at a time; keep the newest
-                // version that isn't older than the one waiting.
-                let older = self.waiting.as_ref().is_some_and(|n| {
-                    n.clock.compare(&remote.clock) == ClockOrdering::SelfDominates
-                });
-                if !older {
-                    tracing::debug!(share_id = %self.ctx.config.id, "a fetch is running; queued the announce");
-                    self.waiting = Some(remote);
+            AnnounceAction::SameFiles => {
+                if let Some(s) = self.state.as_mut() {
+                    merge_same_files(s, &remote);
+                    tracing::info!(share_id = %self.ctx.config.id, provider = %remote.provider, clock = ?s.clock.0,
+                        "a member has the same files as this node: merged its clock, nothing to fetch");
+                    if let Err(e) = persist(&self.ctx.data_dir, &self.ctx.config.id, s) {
+                        tracing::warn!(error = ?e, "could not persist state");
+                    }
                 }
             }
-            Verdict::Fetch { .. } => {
+            AnnounceAction::Confirms { new_base: false }
+            | AnnounceAction::Keep
+            | AnnounceAction::Superseded => {}
+            AnnounceAction::Queue => {
+                tracing::debug!(share_id = %self.ctx.config.id, "a fetch is running; queued the announce");
+                self.waiting = Some(remote);
+            }
+            AnnounceAction::Fetch => {
                 self.fetch = Some(
                     start_fetch(
                         &mut self.fetch_seq,
@@ -1280,10 +1270,7 @@ impl ShareLoop {
                     tracing::warn!(share_id = %self.ctx.config.id, provider = %remote.provider,
                         manifest = %remote.manifest, version_hash = %remote.version_hash,
                         "refused a remote version: {refusal}");
-                    if self.refused.len() >= REFUSED_MEMO_CAP {
-                        self.refused.clear();
-                    }
-                    self.refused.insert(remote.manifest.clone());
+                    remember_refused(&mut self.refused, &remote.manifest);
                 }
                 None => {
                     tracing::warn!(error = ?e, share_id = %self.ctx.config.id, "apply_remote failed")
@@ -1344,28 +1331,26 @@ impl ShareLoop {
             },
         }
         let clock_gen = clockgen::generation_of(self.clock_reset.as_ref());
-        if let Some(queued) = self
-            .waiting
-            .take()
-            .filter(|q| q.clock.generation() == clock_gen)
-        {
-            match judge(&self.ctx.config.id, self.state.as_ref(), &queued) {
-                Verdict::Fetch { .. } if self.refused.contains(&queued.manifest) => {}
-                Verdict::Fetch { .. } => {
-                    self.fetch = Some(
-                        start_fetch(
-                            &mut self.fetch_seq,
-                            queued,
-                            &self.ctx,
-                            &self.transfer,
-                            &self.root,
-                            self.required,
-                            &self.fetch_tx,
-                        )
-                        .await,
-                    );
-                }
-                Verdict::Ignore | Verdict::LocalWins => {}
+        if let Some(queued) = self.waiting.take() {
+            if fetch_waiting(
+                &self.ctx.config.id,
+                self.state.as_ref(),
+                &queued,
+                clock_gen,
+                &self.refused,
+            ) {
+                self.fetch = Some(
+                    start_fetch(
+                        &mut self.fetch_seq,
+                        queued,
+                        &self.ctx,
+                        &self.transfer,
+                        &self.root,
+                        self.required,
+                        &self.fetch_tx,
+                    )
+                    .await,
+                );
             }
         }
     }

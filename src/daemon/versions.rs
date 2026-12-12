@@ -430,17 +430,118 @@ pub(super) fn enter_generation(state: &mut ShareState, generation: u64, peer_id_
 /// only itself in it, concurrent with everyone else's. Without this each
 /// pair would fetch the whole share from one another to find it unchanged.
 pub(super) fn merge_same_files(state: &mut ShareState, remote: &RemoteVersion) -> bool {
-    if state.version_hash != remote.version_hash {
+    if !same_files_under_another_clock(state, remote) {
         return false;
     }
-    match state.clock.compare(&remote.clock) {
-        ClockOrdering::Concurrent | ClockOrdering::OtherDominates => {
-            state.clock.merge(&remote.clock);
-            state.base = state.manifest.clone();
-            true
-        }
-        ClockOrdering::Equal | ClockOrdering::SelfDominates => false,
+    state.clock.merge(&remote.clock);
+    state.base = state.manifest.clone();
+    true
+}
+
+/// `merge_same_files`' condition: the remote has our files, under a clock
+/// ours doesn't cover.
+pub(super) fn same_files_under_another_clock(state: &ShareState, remote: &RemoteVersion) -> bool {
+    state.version_hash == remote.version_hash
+        && matches!(
+            state.clock.compare(&remote.clock),
+            ClockOrdering::Concurrent | ClockOrdering::OtherDominates
+        )
+}
+
+/// What a member's announce asks of this node. `announce_action` decides
+/// it from what the share knows; `ShareLoop::on_announce` carries it out.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AnnounceAction {
+    /// From another clock generation: clocks are only compared within one.
+    /// An older one is from a member that hasn't heard of the reset yet (it
+    /// gets the record on the next tick); a newer one we can't check until
+    /// an Owner's record for it arrives.
+    OtherGeneration,
+    /// A version already refused for its key epoch, announced again.
+    Refused,
+    /// Exactly our version: the member has it. With `new_base` our files
+    /// become the base later concurrent edits are measured against (they
+    /// weren't already).
+    Confirms { new_base: bool },
+    /// Our files under a clock ours doesn't cover (after a reset every
+    /// member is in that position): merge the clock, fetch nothing.
+    SameFiles,
+    /// Older than ours, or concurrent and ours wins: nothing to do.
+    Keep,
+    /// Worth fetching, and nothing is being fetched: start.
+    Fetch,
+    /// Worth fetching while a fetch runs (one per share at a time): it
+    /// waits, in place of whatever waited.
+    Queue,
+    /// Worth fetching, but what already waits is newer: dropped.
+    Superseded,
+}
+
+/// Decide what to do about a verified announce. Reads only: nothing is
+/// changed, fetched or written here.
+pub(super) fn announce_action(
+    share_id: &str,
+    state: Option<&ShareState>,
+    remote: &RemoteVersion,
+    clock_gen: u64,
+    refused: &HashSet<String>,
+    fetching: bool,
+    waiting: Option<&RemoteVersion>,
+) -> AnnounceAction {
+    if remote.clock.generation() != clock_gen {
+        return AnnounceAction::OtherGeneration;
     }
+    if refused.contains(&remote.manifest) {
+        return AnnounceAction::Refused;
+    }
+    if let Some(s) = state {
+        if s.clock == remote.clock && s.version_hash == remote.version_hash {
+            return AnnounceAction::Confirms {
+                new_base: s.base != s.manifest,
+            };
+        }
+        if same_files_under_another_clock(s, remote) {
+            return AnnounceAction::SameFiles;
+        }
+    }
+    match judge(share_id, state, remote) {
+        Verdict::Ignore | Verdict::LocalWins => AnnounceAction::Keep,
+        Verdict::Fetch { .. } if !fetching => AnnounceAction::Fetch,
+        Verdict::Fetch { .. } => {
+            // Keep the newest version that isn't older than the one waiting.
+            let older = waiting
+                .is_some_and(|w| w.clock.compare(&remote.clock) == ClockOrdering::SelfDominates);
+            if older {
+                AnnounceAction::Superseded
+            } else {
+                AnnounceAction::Queue
+            }
+        }
+    }
+}
+
+/// Whether the announce that waited behind a fetch should be fetched now
+/// that the fetch is over: still in the share's clock generation, still
+/// worth having given what the share has now, and not refused meanwhile.
+pub(super) fn fetch_waiting(
+    share_id: &str,
+    state: Option<&ShareState>,
+    queued: &RemoteVersion,
+    clock_gen: u64,
+    refused: &HashSet<String>,
+) -> bool {
+    queued.clock.generation() == clock_gen
+        && matches!(judge(share_id, state, queued), Verdict::Fetch { .. })
+        && !refused.contains(&queued.manifest)
+}
+
+/// Remember a manifest refused for its key epochs, so its re-announces are
+/// ignored. The memo is bounded: at `REFUSED_MEMO_CAP` it starts over.
+pub(super) fn remember_refused(refused: &mut HashSet<String>, manifest: &str) {
+    if refused.len() >= REFUSED_MEMO_CAP {
+        refused.clear();
+    }
+    refused.insert(manifest.to_owned());
 }
 
 /// LWW tiebreak: later timestamp wins; on tie, lexicographically larger
