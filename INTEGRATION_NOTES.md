@@ -377,6 +377,13 @@ Now (`src/share.rs`):
   `share-list`, returned as the second field of D-Bus `ShareList`,
   carried in tickets; at most 256 bytes and no control characters,
   since another machine's ticket supplies it. Never hashed.
+  One machine keeps the names of its shares apart (decided Dec 11, 2026):
+  `share-add` and `share-join` refuse one already in use there
+  (`sharename::refuse_taken`), and `share-join --name` (D-Bus
+  `ShareJoinAs`) calls the joined share something else locally. That is
+  what lets a command take a name where it took an id
+  (`sharename::resolve`). Shares from before the rule may share a name;
+  the command then lists them and asks for the id.
 - The secret is never logged, announced or returned over D-Bus
   (`TopicSecret`'s `Debug` prints `TopicSecret(..)`). The gossip topic
   id is as good as the secret for joining gossip; it is sent only to

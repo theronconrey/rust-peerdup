@@ -122,9 +122,15 @@ jobs:
           rust-peerdup --data-dir /tmp/peer whoami
           mkdir -p /tmp/share
           rust-peerdup --data-dir /tmp/peer share-add --name ci --path /tmp/share --role sync
-          # --topic is still accepted for --name; same name, different share.
-          rust-peerdup --data-dir /tmp/peer share-add --topic ci --path /tmp/share2 --role sync
-          test "$(rust-peerdup --data-dir /tmp/peer share-list | grep -c ' ci ')" = 2
+          # A name this machine already uses is refused for a new share.
+          if rust-peerdup --data-dir /tmp/peer share-add --name ci --path /tmp/share2 --role sync; then
+            echo "a second share named ci was accepted"; exit 1
+          fi
+          # --topic is still accepted for --name.
+          rust-peerdup --data-dir /tmp/peer share-add --topic ci2 --path /tmp/share2 --role sync
+          test "$(rust-peerdup --data-dir /tmp/peer share-list | grep -c '^ci')" = 2
+          # A share is named by its name.
+          rust-peerdup --data-dir /tmp/peer share-members ci2
           test "$(stat -c %a /tmp/peer/shares/*/share.json | sort -u)" = 600
           rust-peerdup --data-dir /tmp/peer share-list
           # The test-only idle timing isn't in the shipped binary.

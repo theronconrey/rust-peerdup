@@ -83,7 +83,15 @@ before it is merged.
 Out of bounds for all six: the wire format, tickets, membership and key
 protocol. If a stage seems to need one of them, that is a stop (gate 7).
 
-### U1. Shares by name
+### U1. Shares by name (done)
+
+Decided: a name this machine already uses is refused, and `share-join`
+takes `--name`. Two things turned out differently from what is written
+below. `share-join --name` needed one new D-Bus method, `ShareJoinAs`;
+the existing ones are unchanged. And two tests had put two shares with
+one name on one machine on purpose (the RPM smoke test and
+`tests/e2e-isolation.sh`): they now check that this is refused, and the
+isolation test's two `photos` shares are on two machines.
 
 *A user gets:* every command that takes a share takes its name.
 `share-list` leads with the name.

@@ -19,6 +19,7 @@ mod rotation;
 mod settings;
 mod share;
 mod share_state;
+mod sharename;
 mod skew;
 #[cfg(test)]
 mod testrand;
@@ -111,6 +112,8 @@ enum Cmd {
     /// Change a share's settings (Owners only). The daemon signs them and
     /// sends them to the members; invites carry them.
     ShareSet {
+        /// The share: its name, its id, or the start of its id.
+        #[arg(value_name = "SHARE")]
         id: String,
         /// Remove members not seen for longer than this, like 30d, 12w or
         /// 6m (m = 30 days), at least 7d; or "off". Owners are never
@@ -126,6 +129,8 @@ enum Cmd {
     /// checked (too few members online, or --data-dir with no daemon),
     /// unless --yes --ignore-clock.
     SharePrune {
+        /// The share: its name, its id, or the start of its id.
+        #[arg(value_name = "SHARE")]
         id: String,
         /// How long a member must have gone unseen, like 30d or 12w; at
         /// least 1d.
@@ -145,7 +150,11 @@ enum Cmd {
     /// Drop a share from this machine only. The other members are not told
     /// and still list you; to leave a share, use share-leave. The files in
     /// the share folder stay.
-    ShareRemove { id: String },
+    ShareRemove {
+        /// The share: its name, its id, or the start of its id.
+        #[arg(value_name = "SHARE")]
+        id: String,
+    },
     /// Leave a share: sign your own removal and drop the share from this
     /// machine, keeping only a small tombstone; the daemon sends the
     /// removal until a member confirms it (across restarts), then forgets
@@ -154,11 +163,19 @@ enum Cmd {
     /// they add later; you keep everything up to now. The only Owner of a
     /// share can't leave it. With --data-dir the daemon starts sending
     /// when it next starts.
-    ShareLeave { id: String },
+    ShareLeave {
+        /// The share: its name, its id, or the start of its id.
+        #[arg(value_name = "SHARE")]
+        id: String,
+    },
     /// Rotate the encryption key for a share. Generates a new key, appends
     /// it to the keyring (as a new epoch). Old ciphertexts encrypted under
     /// previous epochs remain decryptable.
-    ShareRotateKey { id: String },
+    ShareRotateKey {
+        /// The share: its name, its id, or the start of its id.
+        #[arg(value_name = "SHARE")]
+        id: String,
+    },
     /// Start a share's version clocks again (Owners only). For a share
     /// that stopped syncing because of its clocks: every announce is
     /// refused, with "above the limit" or "never a member" in the log.
@@ -166,10 +183,16 @@ enum Cmd {
     /// Members whose files are the same carry on without copying anything;
     /// where two members' files differ, the newer version wins and the
     /// other side's changes are kept as conflict copies.
-    ShareResetClocks { id: String },
+    ShareResetClocks {
+        /// The share: its name, its id, or the start of its id.
+        #[arg(value_name = "SHARE")]
+        id: String,
+    },
     /// Print an invitation ticket for a share. Adds the invitee to the
     /// share's auth group as a side effect.
     ShareInvite {
+        /// The share: its name, its id, or the start of its id.
+        #[arg(value_name = "SHARE")]
         id: String,
         /// Invitee's 64-char hex public key (from `peerdup whoami` on their
         /// machine). The new `Add` op binds this key as a member.
@@ -193,15 +216,30 @@ enum Cmd {
         /// Local folder where this peer's working copy lives.
         #[arg(long)]
         path: PathBuf,
+        /// What to call the share on this machine. Default: the name in
+        /// the ticket. Needed when this machine already has a share with
+        /// that name.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// List peers observed in this share's history. Activity-based, not
     /// ACL-based; for ACL membership use `share members`.
-    SharePeers { id: String },
+    SharePeers {
+        /// The share: its name, its id, or the start of its id.
+        #[arg(value_name = "SHARE")]
+        id: String,
+    },
     /// List current ACL members, their roles and when each was last seen,
     /// and the share's idle timeout.
-    ShareMembers { id: String },
+    ShareMembers {
+        /// The share: its name, its id, or the start of its id.
+        #[arg(value_name = "SHARE")]
+        id: String,
+    },
     /// Revoke a member from a share's auth group.
     ShareRevoke {
+        /// The share: its name, its id, or the start of its id.
+        #[arg(value_name = "SHARE")]
         id: String,
         /// 64-char hex public key of the member to remove.
         peer_pubkey: String,
@@ -262,6 +300,7 @@ async fn main() -> Result<()> {
         }
         Cmd::ShareSet { id, idle_timeout } => {
             let idle = settings::parse_idle_timeout(&idle_timeout, &settings::timing())?;
+            let id = share_id(&direct_dir, id).await?;
             match direct_dir {
                 Some(dd) => cmd_share_set_direct(dd, id, idle),
                 None => cmd_share_set(id, idle).await,
@@ -274,6 +313,7 @@ async fn main() -> Result<()> {
             ignore_clock,
         } => {
             let limit = settings::parse_prune_idle(&idle, &settings::timing())?;
+            let id = share_id(&direct_dir, id).await?;
             match direct_dir {
                 Some(dd) => cmd_share_prune_direct(dd, id, limit, yes, ignore_clock),
                 None => cmd_share_prune(id, limit, yes, ignore_clock).await,
@@ -283,55 +323,115 @@ async fn main() -> Result<()> {
             Some(dd) => cmd_share_list_direct(dd),
             None => cmd_share_list().await,
         },
-        Cmd::ShareRemove { id } => match direct_dir {
-            Some(dd) => cmd_share_remove_direct(dd, id),
-            None => cmd_share_remove(id).await,
-        },
-        Cmd::ShareLeave { id } => match direct_dir {
-            Some(dd) => cmd_share_leave_direct(dd, id),
-            None => cmd_share_leave(id).await,
-        },
-        Cmd::ShareRotateKey { id } => match direct_dir {
-            Some(dd) => cmd_share_rotate_key_direct(dd, id),
-            None => cmd_share_rotate_key(id).await,
-        },
-        Cmd::ShareResetClocks { id } => match direct_dir {
-            Some(dd) => cmd_share_reset_clocks_direct(dd, id),
-            None => cmd_share_reset_clocks(id).await,
-        },
+        Cmd::ShareRemove { id } => {
+            let id = share_id(&direct_dir, id).await?;
+            match direct_dir {
+                Some(dd) => cmd_share_remove_direct(dd, id),
+                None => cmd_share_remove(id).await,
+            }
+        }
+        Cmd::ShareLeave { id } => {
+            let id = share_id(&direct_dir, id).await?;
+            match direct_dir {
+                Some(dd) => cmd_share_leave_direct(dd, id),
+                None => cmd_share_leave(id).await,
+            }
+        }
+        Cmd::ShareRotateKey { id } => {
+            let id = share_id(&direct_dir, id).await?;
+            match direct_dir {
+                Some(dd) => cmd_share_rotate_key_direct(dd, id),
+                None => cmd_share_rotate_key(id).await,
+            }
+        }
+        Cmd::ShareResetClocks { id } => {
+            let id = share_id(&direct_dir, id).await?;
+            match direct_dir {
+                Some(dd) => cmd_share_reset_clocks_direct(dd, id),
+                None => cmd_share_reset_clocks(id).await,
+            }
+        }
         Cmd::ShareInvite {
             id,
             invitee_pubkey,
             role,
             auth_role,
-        } => match direct_dir {
-            Some(dd) => cmd_share_invite_direct(dd, id, invitee_pubkey, role, auth_role),
-            None => cmd_share_invite(id, invitee_pubkey, role, auth_role).await,
-        },
-        Cmd::ShareJoin { ticket, path } => {
-            let ticket = resolve_ticket_arg(ticket)?;
+        } => {
+            let id = share_id(&direct_dir, id).await?;
             match direct_dir {
-                Some(dd) => cmd_share_join_direct(dd, ticket, path),
-                None => cmd_share_join(ticket, path).await,
+                Some(dd) => cmd_share_invite_direct(dd, id, invitee_pubkey, role, auth_role),
+                None => cmd_share_invite(id, invitee_pubkey, role, auth_role).await,
             }
         }
-        Cmd::SharePeers { id } => match direct_dir {
-            Some(dd) => cmd_share_peers_direct(dd, id),
-            None => cmd_share_peers(id).await,
-        },
-        Cmd::ShareMembers { id } => match direct_dir {
-            Some(dd) => cmd_share_members_direct(dd, id),
-            None => cmd_share_members(id).await,
-        },
-        Cmd::ShareRevoke { id, peer_pubkey } => match direct_dir {
-            Some(dd) => cmd_share_revoke_direct(dd, id, peer_pubkey),
-            None => cmd_share_revoke(id, peer_pubkey).await,
-        },
+        Cmd::ShareJoin { ticket, path, name } => {
+            let ticket = resolve_ticket_arg(ticket)?;
+            if let Some(n) = &name {
+                share::validate_name(n)?;
+            }
+            match direct_dir {
+                Some(dd) => cmd_share_join_direct(dd, ticket, path, name),
+                None => cmd_share_join(ticket, path, name).await,
+            }
+        }
+        Cmd::SharePeers { id } => {
+            let id = share_id(&direct_dir, id).await?;
+            match direct_dir {
+                Some(dd) => cmd_share_peers_direct(dd, id),
+                None => cmd_share_peers(id).await,
+            }
+        }
+        Cmd::ShareMembers { id } => {
+            let id = share_id(&direct_dir, id).await?;
+            match direct_dir {
+                Some(dd) => cmd_share_members_direct(dd, id),
+                None => cmd_share_members(id).await,
+            }
+        }
+        Cmd::ShareRevoke { id, peer_pubkey } => {
+            let id = share_id(&direct_dir, id).await?;
+            match direct_dir {
+                Some(dd) => cmd_share_revoke_direct(dd, id, peer_pubkey),
+                None => cmd_share_revoke(id, peer_pubkey).await,
+            }
+        }
         Cmd::Whoami => match direct_dir {
             Some(dd) => cmd_whoami_direct(dd),
             None => cmd_whoami().await,
         },
     }
+}
+
+/// The id of the share a command was given by name, id or the start of
+/// its id (`sharename::resolve`), among the shares this machine has: the
+/// daemon's list, or with `--data-dir` what is on disk.
+async fn share_id(direct_dir: &Option<PathBuf>, typed: String) -> Result<String> {
+    let shares = match direct_dir {
+        Some(dd) => known_shares_on_disk(dd)?,
+        None => client::DaemonClient::connect()
+            .await?
+            .share_list()
+            .await?
+            .into_iter()
+            .map(|(id, name, path, _role, _created_at)| sharename::Known { id, name, path })
+            .collect(),
+    };
+    Ok(sharename::resolve(&typed, &shares)?)
+}
+
+/// As `share-list` shows them: configured shares, and those this node is
+/// leaving.
+fn known_shares_on_disk(data_dir: &std::path::Path) -> Result<Vec<sharename::Known>> {
+    let mut out = sharename::of_configs(&share::load_all(data_dir)?);
+    for (t, _) in tombstone::load_all(data_dir) {
+        if !out.iter().any(|k| k.id == t.share.id) {
+            out.push(sharename::Known {
+                id: t.share.id,
+                name: t.share.name,
+                path: t.share.root_path.display().to_string(),
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Direct mode (`--data-dir` with a client command) edits the same files
@@ -561,18 +661,20 @@ const LEAVING: &str = "leaving";
 /// `(id, role, name, path)` rows, with a note after broken and leaving
 /// shares.
 fn print_shares(rows: Vec<(String, String, String, String)>) {
-    println!("{:<18} {:<8} {:<20} PATH", "ID", "ROLE", "NAME");
+    println!("{:<20} {:<18} {:<8} PATH", "NAME", "ID", "ROLE");
     for (id, role, name, path) in rows {
         let note = match role.as_str() {
             LEAVING => "  leaving (waiting to reach a member)",
             BROKEN => "  broken: its auth.log doesn't replay; share-remove it and join again",
             _ => "",
         };
+        // A share from before names existed may have none.
+        let name = if name.is_empty() { "-" } else { name.as_str() };
         println!(
-            "{:<18} {:<8} {:<20} {}{note}",
+            "{:<20} {:<18} {:<8} {}{note}",
+            truncate(name, 20),
             id,
             role,
-            truncate(&name, 20),
             path
         );
     }
@@ -726,7 +828,7 @@ async fn cmd_share_invite(
     Ok(())
 }
 
-async fn cmd_share_join(ticket_str: String, path: PathBuf) -> Result<()> {
+async fn cmd_share_join(ticket_str: String, path: PathBuf, name: Option<String>) -> Result<()> {
     let path = if path.is_absolute() {
         path
     } else {
@@ -737,7 +839,9 @@ async fn cmd_share_join(ticket_str: String, path: PathBuf) -> Result<()> {
         .and_then(|t| t.settings)
         .and_then(|s| s.idle_timeout_secs);
     let client = client::DaemonClient::connect().await?;
-    let share_id = client.share_join(&ticket_str, &path).await?;
+    let share_id = client
+        .share_join(&ticket_str, &path, name.as_deref())
+        .await?;
     println!("Joined share {share_id} at {}", path.display());
     print_join_settings(idle);
     Ok(())
@@ -807,12 +911,16 @@ fn cmd_share_add_direct(
         return Err(anyhow!("seed path does not exist: {path:?}"));
     }
     let config = ShareConfig::create(name, path, role)?;
-    if share::load_all(&data_dir)?
-        .iter()
-        .any(|c| c.id == config.id)
-    {
+    let configs = share::load_all(&data_dir)?;
+    if configs.iter().any(|c| c.id == config.id) {
         return Err(anyhow!("share {} is already configured", config.id));
     }
+    sharename::refuse_taken(
+        &config.name,
+        &sharename::of_configs(&configs),
+        sharename::ADD_ANOTHER,
+    )
+    .map_err(|e| anyhow!(e))?;
 
     // Auth log first, share.json last: the daemon only starts shares that
     // have both.
@@ -1192,7 +1300,12 @@ fn cmd_share_invite_direct(
     Ok(())
 }
 
-fn cmd_share_join_direct(data_dir: PathBuf, ticket_str: String, path: PathBuf) -> Result<()> {
+fn cmd_share_join_direct(
+    data_dir: PathBuf,
+    ticket_str: String,
+    path: PathBuf,
+    name: Option<String>,
+) -> Result<()> {
     let _lock = lock_for_direct_write(&data_dir)?;
     // Everything in the ticket is checked before anything is written.
     let ticket = ticket::Ticket::decode(&ticket_str)?;
@@ -1206,6 +1319,13 @@ fn cmd_share_join_direct(data_dir: PathBuf, ticket_str: String, path: PathBuf) -
             ticket.share_id
         ));
     }
+    let name = name.unwrap_or_else(|| ticket.name.clone());
+    sharename::refuse_taken(
+        &name,
+        &sharename::of_configs(&configs),
+        sharename::JOIN_ANOTHER,
+    )
+    .map_err(|e| anyhow!(e))?;
 
     let path = if path.is_absolute() {
         path
@@ -1213,7 +1333,13 @@ fn cmd_share_join_direct(data_dir: PathBuf, ticket_str: String, path: PathBuf) -
         std::env::current_dir()?.join(path)
     };
     std::fs::create_dir_all(&path)?;
-    let cfg = ticket::install_join(&data_dir, &ticket, &auth_state, path)?;
+    let mut cfg = ticket::install_join(&data_dir, &ticket, &auth_state, path)?;
+    if cfg.name != name {
+        // The name is this machine's label for the share; nothing else
+        // in what the ticket installed depends on it.
+        cfg.name = name;
+        cfg.save(&data_dir)?;
+    }
 
     println!(
         "Joined share {} ({}) at {}",
