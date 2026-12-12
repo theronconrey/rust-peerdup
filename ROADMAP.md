@@ -53,6 +53,130 @@ does, this section wins.
 
 ---
 
+## Current work: what a user sees
+
+The plan for the list above, written Dec 11, 2026. Six stages, in order,
+each its own pull request (U3 may be two). A stage starts when the one
+before it is merged.
+
+### How each stage goes (the gates)
+
+1. **Decide first.** A stage lists the choices that are the owner's. Work
+   starts when they are answered; the recommended answer is written down
+   so "go" is enough.
+2. **Draft pull request.** One stage, one purpose. A change that only
+   moves code and a change in behaviour are never the same pull request.
+3. **CI is the judge.** Format, clippy, unit tests, the RPM build and the
+   end-to-end tests all green before the pull request leaves draft. (The
+   agent's environment can't build the crate, so nothing is called done
+   on a local check.)
+4. **Tests come with the behaviour.** A decision goes in a plain function
+   with unit tests (CLAUDE.md, "Where the daemon's code is"); what a user
+   types is exercised in `tests/e2e-sync.sh` or `tests/e2e-dbus.sh`.
+5. **The documents stay true** in the same pull request: README,
+   CLAUDE.md, INTEGRATION_NOTES.md, the man page's source (`--help`),
+   and this section, where the stage is marked done.
+6. **The owner merges**, or says to. Nothing merges on green alone.
+7. **Stop and say so** when a stage can't follow a rule or turns out
+   larger than written here, instead of working around it.
+
+Out of bounds for all six: the wire format, tickets, membership and key
+protocol. If a stage seems to need one of them, that is a stop (gate 7).
+
+### U1. Shares by name
+
+*A user gets:* every command that takes a share takes its name.
+`share-list` leads with the name.
+
+- A plain function resolves what was typed against the local shares:
+  an exact id, else a name if exactly one share has it, else an id
+  prefix if exactly one matches. Otherwise an error that lists the
+  candidates with their ids and folders.
+- Resolved in the CLI, for both the D-Bus and `--data-dir` paths. The
+  D-Bus interface keeps taking ids, so it doesn't change.
+- `tests/e2e-sync.sh` and the README stop piping `share-list` through
+  `awk`.
+
+*Owner decides:* whether `share-add` and `share-join` refuse a name this
+machine already uses. Recommended: yes, with `--name` on `share-join` to
+pick another; names stay non-unique between machines, as now.
+
+### U2. `status`
+
+*A user gets:* `peerdup status`: one line per share with its name,
+folder, state, members online, and when it last changed.
+
+- The share loop publishes a small snapshot whenever something a user
+  would see changes; the snapshot is computed by a plain function from
+  the loop's state. States: `synced`, `syncing`, `waiting for a key`,
+  `paused` (U4), `problem` with the reason.
+- New D-Bus method `Status` (the one Phase 7 lists). With `--data-dir`
+  and no daemon, `status` says so and shows what is on disk.
+
+*Owner decides:* the state names, since they become part of the
+interface. Recommended: the five above.
+
+### U3. `watch` and the D-Bus signals
+
+*A user gets:* `peerdup watch`, which prints a line when a share's state
+changes, a member joins or goes, or a conflict copy is made. The same
+events are what the UI will listen to.
+
+- Signals `ShareStateChanged`, `MemberChanged` and `Conflict` (Phase 7's
+  list), sent from the snapshots of U2.
+- The introspection XML ships in `/usr/share/dbus-1/interfaces/`.
+
+*Owner decides, before this merges:* the final bus name. Signals are the
+first thing a client subscribes to, so this is the last cheap moment.
+`org.peerdup.Daemon1` implies owning peerdup.org;
+`io.github.theronconrey.Peerdup1` is what Flatpak wants. Recommended: the
+second, changed in a pull request of its own just before this one.
+
+### U4. Pause and resume
+
+*A user gets:* `share-pause NAME` and `share-resume NAME`. A paused share
+neither sends nor fetches files, stays paused across restarts, and shows
+as `paused` in `status`.
+
+- The flag lives in the share's config. The loop keeps running: it still
+  takes in membership changes and key rotations, so a revocation reaches
+  a paused machine and resuming needs no catching up on keys.
+
+*Owner decides:* whether a paused share still serves the versions it has
+to other members. Recommended: no. Paused means no file traffic either
+way.
+
+### U5. A short quick start
+
+*A user gets:* two machines syncing in four commands, one of them
+`whoami`, with nothing to copy but the key and the ticket.
+
+- `--role` defaults to `sync` (the only role that runs). Name and folder
+  become positional: `share-add NAME FOLDER`, `share-invite NAME KEY`,
+  `share-join FOLDER` reading the ticket from standard input. The old
+  spellings keep working.
+- The README's quick start is rewritten around those commands, and the
+  end-to-end test runs the same ones, so the README can't drift from
+  what works.
+
+*Owner decides:* whether to add short command names (`add`, `invite`,
+`join`, `list`) beside the `share-` ones. Recommended: not yet; decide
+with the UI's vocabulary in U6.
+
+### U6. The UI (Phase 8)
+
+Not planned here. It needs its own decisions (toolkit and language from
+what Fedora packages, the app id, what the first version leaves out) and
+is planned when U1 to U5 are merged, against the interface they leave.
+
+### Not part of this
+
+The candidates to take out (above) stay undecided and untouched. So do
+Phases 7.5, 7.6, 9 and 10, except where a stage here finishes one of
+their items; that stage then marks it done there.
+
+---
+
 ## Status snapshot
 
 | Phase | State | Estimate |

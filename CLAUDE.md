@@ -48,6 +48,10 @@ outsiders, relays and former members never are. Don't add protocol to
 defend a share against a member who is still in it, and don't remove the
 defenses that exist without the owner deciding it. What comes first now is
 what a user sees: shares by name, `status`, `watch`, a short quick start.
+The plan is ROADMAP.md, "Current work: what a user sees": six stages
+(U1 to U6), one at a time, each with the owner's decisions listed first
+and the same gates. Read the stage you are on and its gates before
+starting; don't start the next stage until the one before is merged.
 
 ## Where to read first
 
