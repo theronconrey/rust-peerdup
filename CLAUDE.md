@@ -203,6 +203,17 @@ the `runtime.shares` lock long enough to look up the sender; reads
 that don't need a per-share task (`Whoami`, `ShareList`, `SharePeers`)
 go directly off `runtime.data_dir` from disk.
 
+### Shares are named by people, ids are for the machine
+A command takes a share as its name, its id, or the start of its id;
+`sharename::resolve` turns that into the id in the CLI (`share_id` in
+`main.rs`), for the D-Bus and `--data-dir` paths alike. Everything past
+that point, the D-Bus interface included, takes ids only. A new command
+that takes a share resolves it the same way. A name is unique on one
+machine for new shares (`sharename::refuse_taken` in `share-add` and
+`share-join`, both paths) and means nothing between machines: never
+derive anything from it. `share-list` prints NAME, ID, ROLE, PATH; the
+test scripts read the id from the second column.
+
 ## How to build, test, run
 
 ```bash
@@ -232,10 +243,10 @@ mkdir -p $ROOT_A
 echo "hello" > $ROOT_A/test.txt
 
 ./target/debug/rust-peerdup --data-dir $PEER_A \
-    share-add --topic demo --path $ROOT_A --role sync
+    share-add --name demo --path $ROOT_A --role sync
 
 TICKET=$(./target/debug/rust-peerdup --data-dir $PEER_A \
-    share-invite "$(./target/debug/rust-peerdup --data-dir $PEER_A share-list | tail -1 | awk '{print $1}')")
+    share-invite demo "$(./target/debug/rust-peerdup --data-dir $PEER_B whoami)")
 
 printf '%s' "$TICKET" | ./target/debug/rust-peerdup --data-dir $PEER_B \
     share-join - --path $ROOT_B
