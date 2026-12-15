@@ -107,7 +107,7 @@ if ! pd a share-add --name "e2e-idle-$$-$RANDOM" --path "$(root a)" --role sync 
     fail "share-add --idle-timeout 45s was refused: build with --features idle-test-hooks"
 fi
 grep -q "Idle timeout: 45s" "$SCRATCH/add.out" || fail "share-add didn't print the idle timeout"
-share="$(pd a share-list | awk 'NR>1 {print $1; exit}')"
+share="$(pd a share-list | awk 'NR>1 {print $2; exit}')"
 pub_a="$(pd a whoami)"; pub_b="$(pd b whoami)"; pub_c="$(pd c whoami)"
 if pd a share-set "$share" --idle-timeout 5s >"$SCRATCH/short.out" 2>&1; then
     fail "an idle timeout below the minimum was accepted"

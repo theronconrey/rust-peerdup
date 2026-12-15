@@ -89,13 +89,34 @@ mkdir -p "$ROOT_A/docs" "$ROOT_B"
 echo "hello from A" > "$ROOT_A/hello.txt"
 head -c 3000000 /dev/urandom > "$ROOT_A/docs/blob.bin"   # spans many chunks
 
-"$BIN" --data-dir "$DATA_A" share-add --name "e2e-sync-$$-$RANDOM" --path "$ROOT_A" --role sync >/dev/null
-SHARE_ID="$("$BIN" --data-dir "$DATA_A" share-list | awk 'NR>1 {print $1; exit}')"
+# Every command below names the share the way a person would: by its
+# name, and once by the start of its id.
+NAME="e2e-sync-$$"
+"$BIN" --data-dir "$DATA_A" share-add --name "$NAME" --path "$ROOT_A" --role sync >/dev/null
+"$BIN" --data-dir "$DATA_A" share-list | awk 'NR==2' | grep -q "^$NAME " \
+    || fail "share-list doesn't lead with the share's name"
+SHARE_ID="$("$BIN" --data-dir "$DATA_A" share-list | awk -v n="$NAME" 'NR>1 && $1==n {print $2}')"
 [ -n "$SHARE_ID" ] || fail "no share id from share-list"
 PUB_B="$("$BIN" --data-dir "$DATA_B" whoami)"
-"$BIN" --data-dir "$DATA_A" share-invite "$SHARE_ID" "$PUB_B" --auth-role writer 2>/dev/null \
+"$BIN" --data-dir "$DATA_A" share-invite "$NAME" "$PUB_B" --auth-role writer 2>/dev/null \
     | "$BIN" --data-dir "$DATA_B" share-join - --path "$ROOT_B" >/dev/null
-ok "A created share $SHARE_ID and B joined it"
+ok "A created share $NAME ($SHARE_ID) and B joined it"
+
+"$BIN" --data-dir "$DATA_B" share-members "$NAME" | grep -q "$PUB_B" \
+    || fail "B can't name the share it joined by its name"
+"$BIN" --data-dir "$DATA_A" share-members "${SHARE_ID:0:6}" | grep -q "$PUB_B" \
+    || fail "the start of the id doesn't find the share"
+if "$BIN" --data-dir "$DATA_A" share-members "no-such-share" >"$SCRATCH/unknown.out" 2>&1; then
+    fail "a name no share has was accepted"
+fi
+grep -q "no share \"no-such-share\"" "$SCRATCH/unknown.out" && grep -q "$SHARE_ID" "$SCRATCH/unknown.out" \
+    || { cat "$SCRATCH/unknown.out"; fail "the error for an unknown name doesn't list the shares"; }
+mkdir -p "$SCRATCH/second"
+if "$BIN" --data-dir "$DATA_A" share-add --name "$NAME" --path "$SCRATCH/second" --role sync >"$SCRATCH/dup.out" 2>&1; then
+    fail "a second share with a name this machine already uses was accepted"
+fi
+grep -q "already has a share named" "$SCRATCH/dup.out" || { cat "$SCRATCH/dup.out"; fail "wrong error for a name in use"; }
+ok "the share is found by name and by the start of its id; a name in use is refused"
 
 info "Starting both daemons"
 "$BIN" --data-dir "$DATA_A" serve --no-dbus >"$LOG_A" 2>&1 & PID_A=$!
@@ -205,7 +226,7 @@ info "Resetting the share's clocks"
 # A is the Owner. Its daemon runs without D-Bus here, so the reset is made
 # with the daemon stopped and taken up when it starts.
 kill -TERM "$PID_A"; wait "$PID_A" 2>/dev/null || true; PID_A=""
-"$BIN" --data-dir "$DATA_A" share-reset-clocks "$SHARE_ID" >/dev/null
+"$BIN" --data-dir "$DATA_A" share-reset-clocks "$NAME" >/dev/null
 "$BIN" --data-dir "$DATA_A" serve --no-dbus >>"$LOG_A" 2>&1 & PID_A=$!
 wait_for "B takes up the new clock generation" grep -q "clocks were reset by an Owner" "$LOG_B"
 wait_for "A and B, with the same files, merge their new clocks" \

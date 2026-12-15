@@ -94,7 +94,7 @@ count_logged() { plain_log "$1" | grep -c "$2" || true; }
 
 tombstone() { test -e "$(data "$1")/leaving/$share/tombstone.json"; }
 tomb_gone() { ! tombstone "$1"; }
-listed_leaving() { pd "$1" share-list | grep "^$share " | grep -q "leaving (waiting to reach a member)"; }
+listed_leaving() { pd "$1" share-list | grep " $share " | grep -q "leaving (waiting to reach a member)"; }
 dropped() { local m; m="$(pd "$1" share-members "$share")" && ! grep -q "$2" <<<"$m"; }
 
 export RUST_LOG="${RUST_LOG:-rust_peerdup=info}"
@@ -103,7 +103,7 @@ info "A creates a share and invites B (writer), C and D (readers)"
 mkdir -p "$(root a)" "$(root b)" "$(root c)" "$(root d)" "$(root b2)"
 echo "hello from A" > "$(root a)/hello.txt"
 pd a share-add --name "e2e-leave-$$-$RANDOM" --path "$(root a)" --role sync >/dev/null
-share="$(pd a share-list | awk 'NR>1 {print $1; exit}')"
+share="$(pd a share-list | awk 'NR>1 {print $2; exit}')"
 pub_b="$(pd b whoami)"; pub_c="$(pd c whoami)"; pub_d="$(pd d whoami)"
 pd a share-invite "$share" "$pub_b" --auth-role writer 2>/dev/null | pd b share-join - --path "$(root b)" >/dev/null
 pd a share-invite "$share" "$pub_c" --auth-role reader 2>/dev/null | pd c share-join - --path "$(root c)" >/dev/null
@@ -112,11 +112,11 @@ ok "share $share: A owner, B writer, C and D readers"
 
 info "B also has a share whose auth.log no longer replays"
 pd b share-add --name "broken-$$" --path "$(root b2)" --role sync >/dev/null
-bad="$(pd b share-list | awk -v p="$(root b2)" 'NR>1 && $4==p {print $1}')"
+bad="$(pd b share-list | awk -v p="$(root b2)" 'NR>1 && $4==p {print $2}')"
 [ -n "$bad" ] || fail "no id for B's second share"
 printf 'not an auth log' > "$(data b)/shares/$bad/auth.log"
-pd b share-list | grep "^$bad " | grep -q broken || fail "share-list doesn't show $bad as broken"
-pd b share-list | grep "^$share " | grep -q " sync " || fail "share-list doesn't show the main share as sync"
+pd b share-list | grep " $bad " | grep -q broken || fail "share-list doesn't show $bad as broken"
+pd b share-list | grep " $share " | grep -q " sync " || fail "share-list doesn't show the main share as sync"
 ok "share-list shows $bad as broken and the main share as usual"
 
 start a; start b; start c; start d

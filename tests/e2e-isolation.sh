@@ -2,14 +2,17 @@
 # SPDX-License-Identifier: MIT
 #
 # Per-share isolation and live revocation, with three daemons on one host.
-# A owns two shares, X and Y, both named "photos"; B is a Writer of both
-# and C a Writer of Y only. C also makes a share of its own named
-# "photos". A runs on a private D-Bus session bus, so it can revoke while
-# it runs, as a desktop daemon does.
+# A owns two shares, X named "photos" and Y named "albums"; B is a Writer
+# of both and C a Writer of Y only. C also makes a share of its own named
+# "photos", like A's X. (One machine keeps its share names apart, so the
+# two "photos" are on two machines, which is where the same name turns up
+# in practice.) A runs on a private D-Bus session bus, so it can revoke
+# while it runs, as a desktop daemon does.
 #
-#   1. Names are labels: the three "photos" shares have three ids, and
-#      C's own share never hears from A's (with topics derived from the
-#      name, it had X's id and topic).
+#   1. Names are labels: A's "photos" and C's "photos" have different
+#      ids, and C's never hears from A's (with topics derived from the
+#      name, it had X's id and topic). On one machine a name in use is
+#      refused for a new share, and a joined share can be given another.
 #   2. X's files reach B; Y's reach B and C.
 #   3. A revokes B from Y while everything runs. B is still a member of
 #      X, so A keeps its connection (iroh-gossip has no per-topic gate;
@@ -94,8 +97,8 @@ never() {
 
 has() { grep -q "$2" "$(root "$1")/$3" 2>/dev/null; }
 exists() { test -e "$(root "$1")/$2"; }
-# The id of the share of daemon $1 whose folder is $2 (share-list: ID ROLE NAME PATH).
-id_of() { pd "$1" share-list | awk -v p="$2" 'NR > 1 && $4 == p {print $1}'; }
+# The id of the share of daemon $1 whose folder is $2 (share-list: NAME ID ROLE PATH).
+id_of() { pd "$1" share-list | awk -v p="$2" 'NR > 1 && $4 == p {print $2}'; }
 # Daemon $1's log without colour codes (tracing colours field names).
 plain() { sed -e 's/\x1b\[[0-9;]*m//g' "$SCRATCH/$1.log" 2>/dev/null; }
 # Log lines of daemon $1 that contain both $2 and $3.
@@ -123,24 +126,31 @@ dbus-daemon --config-file="$SCRATCH/bus.conf" --nofork --nopidfile >"$SCRATCH/bu
 PID[bus]=$!
 wait_for "the bus listens" test -S "$SCRATCH/bus"
 
-info "A makes X and Y, both named photos; B joins both, C joins Y"
+info "A makes X (photos) and Y (albums); B joins both, C joins Y"
 for r in a-x a-y b-x b-y c-y c-z; do mkdir -p "$(root "$r")"; done
 echo "x from A" > "$(root a-x)/x.txt"
 echo "y from A" > "$(root a-y)/y.txt"
 pd a share-add --name photos --path "$(root a-x)" --role sync >/dev/null
-pd a share-add --name photos --path "$(root a-y)" --role sync >/dev/null
+if pd a share-add --name photos --path "$(root a-y)" --role sync >"$SCRATCH/dup.out" 2>&1; then
+    fail "A was given a second share named photos"
+fi
+grep -q "already has a share named" "$SCRATCH/dup.out" || { cat "$SCRATCH/dup.out"; fail "wrong error for a name in use"; }
+pd a share-add --name albums --path "$(root a-y)" --role sync >/dev/null
 X="$(id_of a "$(root a-x)")"; Y="$(id_of a "$(root a-y)")"
 [ -n "$X" ] && [ -n "$Y" ] || fail "no share ids (X=$X Y=$Y)"
-[ "$X" != "$Y" ] || fail "two shares named photos got the same id $X"
+[ "$X" != "$Y" ] || fail "A's two shares got the same id $X"
 pub_b="$(pd b whoami)"; pub_c="$(pd c whoami)"
 pd a share-invite "$X" "$pub_b" --auth-role writer 2>/dev/null | pd b share-join - --path "$(root b-x)" >/dev/null
 pd a share-invite "$Y" "$pub_b" --auth-role writer 2>/dev/null | pd b share-join - --path "$(root b-y)" >/dev/null
-pd a share-invite "$Y" "$pub_c" --auth-role writer 2>/dev/null | pd c share-join - --path "$(root c-y)" >/dev/null
+# C calls Y something of its own; the name is only C's label for it.
+pd a share-invite "$Y" "$pub_c" --auth-role writer 2>/dev/null | pd c share-join - --path "$(root c-y)" --name from-a >/dev/null
+[ "$(id_of c "$(root c-y)")" = "$Y" ] || fail "C's copy of Y doesn't have Y's id"
+pd c share-members from-a | grep -q "$pub_c" || fail "C can't name Y by the name it gave it"
 echo "C's own photos" > "$(root c-z)/own.txt"
 pd c share-add --name photos --path "$(root c-z)" --role sync >/dev/null
 Z="$(id_of c "$(root c-z)")"
 [ -n "$Z" ] && [ "$Z" != "$X" ] && [ "$Z" != "$Y" ] || fail "C's own photos share has id $Z"
-ok "three shares named photos, three ids: X=$X Y=$Y, C's own Z=$Z"
+ok "A's photos and C's photos have two ids: X=$X, C's own Z=$Z (Y=$Y)"
 for p in a c; do
     perms="$(stat -c %a "$(data "$p")"/shares/*/share.json | sort -u)"
     [ "$perms" = 600 ] || fail "${p^^}'s share.json files are mode $perms, not 600"
