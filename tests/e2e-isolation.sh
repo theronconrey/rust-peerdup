@@ -162,6 +162,12 @@ wait_for "A registers on its session bus" grep -q "registered on session bus" "$
 wait_for "X's file reaches B" has b-x "x from A" x.txt
 wait_for "Y's file reaches B" has b-y "y from A" y.txt
 wait_for "Y's file reaches C" has c-y "y from A" y.txt
+# `status` over D-Bus: X has one other member (B), Y two (B and C), all
+# online, and nothing is moving.
+a_status() { viabus status | grep -Eq "^$1 +synced +$2 "; }
+wait_for "A's status: photos synced, 1 of 1 online" a_status photos "1 of 1"
+wait_for "A's status: albums synced, 2 of 2 online" a_status albums "2 of 2"
+viabus status | grep -E "^photos " | grep -q " $(root a-x)\$" || { viabus status; fail "status doesn't end with the folder"; }
 z_hears_a() { exists c-z x.txt || exists c-z y.txt || [ "$(count c "received remote announce" "$Z")" -gt 0 ]; }
 never "anything of A's shares reaches C's own photos share" z_hears_a
 

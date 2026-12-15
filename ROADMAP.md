@@ -109,7 +109,14 @@ isolation test's two `photos` shares are on two machines.
 machine already uses. Recommended: yes, with `--name` on `share-join` to
 pick another; names stay non-unique between machines, as now.
 
-### U2. `status`
+### U2. `status` (done)
+
+Decided: the state names below. A share that isn't running shows as
+`problem` with the reason; `paused` arrives with U4. Differences from
+what is written below: the loop answers when asked (a `ShareCommand`),
+and publishing a snapshot on every change is left to U3, which is what
+needs it. Shares this node is leaving aren't in `status`; `share-list`
+shows those.
 
 *A user gets:* `peerdup status`: one line per share with its name,
 folder, state, members online, and when it last changed.
@@ -479,8 +486,8 @@ extension is JS in gnome-shell's process — IPC is the only path).
 - Stable `org.peerdup.Daemon` interface contract — versioned, documented.
 
 **Still to do (status: partial):**
-- Signals: `ShareStateChanged`, `Conflict`, `MemberChanged`, plus a
-  `Status` method. Phase 8 needs them.
+- Signals: `ShareStateChanged`, `Conflict`, `MemberChanged`. Phase 8
+  needs them. (The `Status` method is done: "Current work", U2.)
 - Ship the introspection XML in `/usr/share/dbus-1/interfaces/`, as
   tamarack does.
 - Pick the final bus name before anyone depends on it. `org.peerdup`

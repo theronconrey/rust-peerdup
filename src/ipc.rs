@@ -15,7 +15,7 @@
 //! the pre-existing data-dir threat model.
 
 use crate::auth::{self, MemberId};
-use crate::daemon::{spawn_share_task, DaemonRuntime, ShareCommand};
+use crate::daemon::{spawn_share_task, DaemonRuntime, ShareCommand, StatusRow, PROBLEM};
 use crate::share::{self, ShareConfig, ShareRole};
 use crate::sharename;
 use crate::{identity, share_state};
@@ -47,6 +47,9 @@ impl Daemon1Iface {
 fn fdo_err(e: anyhow::Error) -> zbus::fdo::Error {
     zbus::fdo::Error::Failed(format!("{e:#}"))
 }
+
+/// How long `Status` waits for one share's answer.
+const STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[interface(name = "org.peerdup.Daemon1")]
 impl Daemon1Iface {
@@ -94,6 +97,42 @@ impl Daemon1Iface {
                 "leaving".to_string(),
                 t.share.created_at.to_rfc3339(),
             ));
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// What a person wants to know about each share this node is in
+    /// (`StatusRow`): its state in a word (`synced`, `syncing`, `waiting
+    /// for a key`, or `problem` with the reason in the next field), the
+    /// other members and how many are online, and when its files last
+    /// changed. Shares this node is leaving aren't listed.
+    async fn status(&self) -> zbus::fdo::Result<Vec<StatusRow>> {
+        let configs = share::load_all(&self.rt.data_dir).map_err(fdo_err)?;
+        let tombstones = crate::tombstone::load_all(&self.rt.data_dir);
+        let mut out = Vec::with_capacity(configs.len());
+        for c in configs {
+            if tombstones.iter().any(|(t, _)| t.share.id == c.id) {
+                continue;
+            }
+            let path = c.root_path.display().to_string();
+            let status = match crate::daemon::share_problem(&self.rt.data_dir, &c) {
+                Some(why) => Err(why),
+                None => self.share_status(&c.id).await,
+            };
+            out.push(match status {
+                Ok(s) => (
+                    c.id,
+                    c.name,
+                    path,
+                    s.state.as_str().to_string(),
+                    String::new(),
+                    s.others,
+                    s.online,
+                    s.changed_at.unwrap_or(0),
+                ),
+                Err(why) => (c.id, c.name, path, PROBLEM.to_string(), why, 0, 0, 0),
+            });
         }
         out.sort();
         Ok(out)
@@ -568,6 +607,30 @@ impl Daemon1Iface {
 
     /// Look up the per-share command sender. Returns a `not found` fdo
     /// error if the share isn't currently running.
+    /// A running share's status from its loop, or why there is none.
+    async fn share_status(&self, id: &str) -> Result<crate::daemon::ShareStatus, String> {
+        let tx = self
+            .rt
+            .shares
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| "not running".to_string())?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(ShareCommand::Status { reply: reply_tx })
+            .await
+            .map_err(|_| "not running".to_string())?;
+        // A share in the middle of a long step answers when it is done;
+        // `status` is for a person and doesn't wait for that.
+        match tokio::time::timeout(STATUS_WAIT, reply_rx).await {
+            Ok(Ok(Ok(status))) => Ok(status),
+            Ok(Ok(Err(e))) => Err(format!("{e:#}")),
+            Ok(Err(_)) => Err("not running".to_string()),
+            Err(_) => Err("busy: no answer yet".to_string()),
+        }
+    }
+
     async fn share_sender(
         &self,
         id: &str,

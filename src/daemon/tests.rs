@@ -1720,3 +1720,44 @@ fn the_memo_of_refused_versions_is_bounded() {
     remember_refused(&mut memo, "one more");
     assert_eq!(memo.len(), 1);
 }
+
+#[test]
+fn a_share_says_in_a_word_what_it_is_doing() {
+    use SyncState::*;
+    // (fetching, publish waits, key ok, key gap)
+    assert_eq!(sync_state(false, false, true, false), Synced);
+    // Files are moving: syncing, whatever else is true.
+    assert_eq!(sync_state(true, false, true, false), Syncing);
+    assert_eq!(sync_state(true, true, false, true), Syncing);
+    // A local change is about to go out.
+    assert_eq!(sync_state(false, true, true, false), Syncing);
+    // It can't: the key that follows a removal isn't here.
+    assert_eq!(sync_state(false, true, false, false), WaitingForKey);
+    // A member left and nobody has made the next key yet.
+    assert_eq!(sync_state(false, false, true, true), WaitingForKey);
+    // Behind on keys with nothing of our own to publish is not a wait.
+    assert_eq!(sync_state(false, false, false, false), Synced);
+
+    assert_eq!(Synced.as_str(), "synced");
+    assert_eq!(Syncing.as_str(), "syncing");
+    assert_eq!(WaitingForKey.as_str(), "waiting for a key");
+}
+
+#[test]
+fn the_others_online_are_members_with_a_connection_who_are_not_us() {
+    let (me, b, c, stranger) = (
+        MemberId([1; 32]),
+        MemberId([2; 32]),
+        MemberId([3; 32]),
+        MemberId([9; 32]),
+    );
+    assert_eq!(others_online(&[me], &[], me), (0, 0));
+    assert_eq!(others_online(&[me, b, c], &[], me), (2, 0));
+    assert_eq!(others_online(&[me, b, c], &[c], me), (2, 1));
+    // A connection through another share's gate, or our own, isn't a
+    // member of this share being online.
+    assert_eq!(
+        others_online(&[me, b, c], &[stranger, me, b, c], me),
+        (2, 2)
+    );
+}
