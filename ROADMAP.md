@@ -150,9 +150,8 @@ as `paused` in `status`.
   takes in membership changes and key rotations, so a revocation reaches
   a paused machine and resuming needs no catching up on keys.
 
-*Owner decides:* whether a paused share still serves the versions it has
-to other members. Recommended: no. Paused means no file traffic either
-way.
+*Decided (Dec 15, 2026):* a paused share does not serve the versions it
+has to other members. Paused means no file traffic either way.
 
 ### U5. A short quick start
 
@@ -167,14 +166,16 @@ way.
   end-to-end test runs the same ones, so the README can't drift from
   what works.
 
-*Owner decides:* whether to add short command names (`add`, `invite`,
-`join`, `list`) beside the `share-` ones. Recommended: not yet; decide
-with the UI's vocabulary in U6.
+*Decided (Dec 15, 2026):* no short command names (`add`, `invite`,
+`join`, `list`) in U5. They are wanted eventually: settle them with the
+UI's vocabulary in U6, and don't build U5 in a way that makes them
+harder to add.
 
 ### U6. The UI (Phase 8)
 
 Not planned here. It needs its own decisions (toolkit and language from
-what Fedora packages, the app id, what the first version leaves out) and
+what Fedora packages, the app id, what the first version leaves out, the
+short command names U5 left out) and
 is planned when U1 to U5 are merged, against the interface they leave.
 
 ### Not part of this
