@@ -120,6 +120,32 @@ Every PR confirms:
 - [ ] Works with SELinux enforcing
 - [ ] Unit changes pass `systemd-analyze security --user` review
 - [ ] Non-obvious crate behavior is written up in `INTEGRATION_NOTES.md`
+- [ ] Notes about code this PR removes or replaces are moved to
+      `HISTORY.md` or rewritten; `tests/check-notes.sh` passes (section 7)
 - [ ] Any exception to these rules is explained in the PR
 
 Commits are signed off (`git commit -s`, Developer Certificate of Origin).
+
+## 7. Notes
+
+`CLAUDE.md` and `INTEGRATION_NOTES.md` are required reading before a
+change, for people and for coding agents, and an agent follows a stale
+note more faithfully than a person would. So they describe the code as it
+is, and nothing else:
+
+- **Retire a note with its code.** The pull request that removes or
+  replaces something also moves the notes about it to `HISTORY.md` (not
+  required reading, never checked) or rewrites them. A section marked
+  "history" inside the required reading is still required reading; move
+  it.
+- **No numbers that drift.** No test counts, no line numbers of our own
+  files, no "currently N". Name the command that prints the number.
+- **`tests/check-notes.sh` passes.** CI runs it. It fails when a
+  backticked path, `module::name`, `Type::name` of a type defined here, or
+  `CONSTANT` in the required reading points at nothing in the tree. A name
+  it can't resolve but that is right goes in `tests/notes-allow.txt` with
+  a comment.
+
+The check finds names, not meanings: a note can name only things that
+exist and still be wrong. Reading the notes you touched is still part of
+the review.

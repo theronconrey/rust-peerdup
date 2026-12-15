@@ -101,6 +101,13 @@ impl DaemonClient {
             .map_err(map_call_err)
     }
 
+    pub async fn share_reset_clocks(&self, id: &str) -> Result<u64> {
+        self.proxy
+            .call("ShareResetClocks", &(id,))
+            .await
+            .map_err(map_call_err)
+    }
+
     pub async fn share_set(&self, id: &str, idle_timeout_secs: u64) -> Result<()> {
         self.proxy
             .call("ShareSet", &(id, idle_timeout_secs))

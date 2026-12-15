@@ -477,6 +477,17 @@ impl AuthState {
         out
     }
 
+    /// Everyone who is, or has been and was removed from, the group: the
+    /// only peers whose edits a vector clock can count
+    /// (`Announce::verify`).
+    pub fn ever_members(&self, group_id: MemberId) -> Vec<MemberId> {
+        let mut out: Vec<MemberId> = self.members(group_id).into_iter().map(|(m, _)| m).collect();
+        out.extend(self.departed(group_id));
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// The share's designated Owner: the current Owner with the lowest
     /// `MemberId`. It mints the key a leave needs first
     /// (`daemon::auto_rotation`); every node that has the same log picks

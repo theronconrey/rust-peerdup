@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-//! Gossip wire format v6.
+//! Gossip wire format v7.
 //!
 //! Every message on a share's gossip topics is
-//! `bincode((v = 6, nonce, ShareMsg))` with `bincode::config::standard()`
+//! `bincode((v = 7, nonce, ShareMsg))` with `bincode::config::standard()`
 //! and a decode limit of `MAX_GOSSIP_MESSAGE`. Before v4 the envelope was
 //! JSON, which wrote each bincode-encoded auth op as an array of numbers
 //! (about 700 bytes an op), and p2panda-net 0.8.1 refuses to publish
@@ -19,9 +19,9 @@
 //! - key rotations are split into separately signed chunks
 //!   (`rotation::build_signed_rotation`).
 //!
-//! The first byte is the version, so a v6 peer drops anything else
+//! The first byte is the version, so a v7 peer drops anything else
 //! (including the old JSON, which starts with `{`), and an older peer drops
-//! v6. v5 added `Presence` and `Settings` (the idle timeout); since v5 a
+//! v7. v5 added `Presence` and `Settings` (the idle timeout); since v5 a
 //! daemon reports a message in another version once per share run
 //! (`foreign_version`), instead of dropping it silently as v4 did, since
 //! peers on different versions can't sync at all (INTEGRATION_NOTES.md,
@@ -29,9 +29,14 @@
 //! rotations to per-epoch content topics (`topics.rs`), so a v5 node would
 //! hear only the lobby; the version bump makes that a clear error on both
 //! sides instead of a silent stall (INTEGRATION_NOTES.md, "Epoch topics").
+//! v7 added `ClockReset` and the generation entry in announced clocks
+//! (`clockgen.rs`): a v6 node would refuse every clock that carries one as
+//! "not a peer id" and ignore the reset that explains it (INTEGRATION_NOTES.md,
+//! "Clock generations").
 
 use crate::announce::Announce;
 use crate::auth::{AuthState, SignedOp};
+use crate::clockgen::ClockReset;
 use crate::lastseen::Presence;
 use crate::rotation::SignedRotation;
 use crate::settings::SignedSettings;
@@ -39,7 +44,7 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Version byte at the start of every message.
-pub const WIRE_VERSION: u8 = 6;
+pub const WIRE_VERSION: u8 = 7;
 
 /// The gossip layer's maximum message size, set on `GossipConfig`. All
 /// peers must agree on it: a peer with a smaller limit can't receive
@@ -64,6 +69,9 @@ pub enum ShareMsg {
     Presence(Presence),
     /// The share's settings record, signed by an Owner (v5, `settings.rs`).
     Settings(SignedSettings),
+    /// The share's clocks start again in a new generation, signed by an
+    /// Owner (v7, `clockgen.rs`).
+    ClockReset(ClockReset),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -96,7 +104,7 @@ pub fn encode(msg: ShareMsg) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// `None` for anything that isn't a well-formed v6 message.
+/// `None` for anything that isn't a well-formed v7 message.
 pub fn decode(bytes: &[u8]) -> Option<ShareMsg> {
     if bytes.len() > MAX_GOSSIP_MESSAGE || bytes.first() != Some(&WIRE_VERSION) {
         return None;
@@ -105,9 +113,9 @@ pub fn decode(bytes: &[u8]) -> Option<ShareMsg> {
     (env.v == WIRE_VERSION).then_some(env.msg)
 }
 
-/// The version a message that isn't v6 is in, so a peer on another
+/// The version a message that isn't v7 is in, so a peer on another
 /// version can be reported: its first byte, or 3 for the JSON envelope
-/// from before v4. `None` for a v6 message (well-formed or not) and for an
+/// from before v4. `None` for a v7 message (well-formed or not) and for an
 /// empty one.
 pub fn foreign_version(bytes: &[u8]) -> Option<u8> {
     match bytes.first() {
@@ -264,7 +272,7 @@ mod tests {
         let mut bytes = encode(ShareMsg::Announce(ann)).unwrap();
         assert!(matches!(decode(&bytes), Some(ShareMsg::Announce(_))));
         assert_eq!(foreign_version(&bytes), None);
-        for old in [3u8, 4, 5] {
+        for old in [3u8, 4, 5, 6] {
             bytes[0] = old;
             assert!(decode(&bytes).is_none());
             assert_eq!(foreign_version(&bytes), Some(old));
@@ -301,6 +309,12 @@ mod tests {
             Some(ShareMsg::Settings(back)) => assert_eq!(back, s),
             other => panic!("expected settings, got {other:?}"),
         }
+        let r = ClockReset::sign(&sender, group, 2);
+        let bytes = encode(ShareMsg::ClockReset(r.clone())).unwrap();
+        match decode(&bytes) {
+            Some(ShareMsg::ClockReset(back)) => assert_eq!(back, r),
+            other => panic!("expected a clock reset, got {other:?}"),
+        }
     }
 
     #[test]
@@ -314,5 +328,118 @@ mod tests {
         // An item over budget travels alone.
         let big = chunk_by_size(vec![vec![0u8; 20_000], vec![1u8; 10]], 10_000, Vec::len);
         assert_eq!(big.len(), 2);
+    }
+
+    use crate::testrand::Rng;
+
+    #[test]
+    fn chunking_any_items_keeps_them_all_in_order_within_the_budget() {
+        for seed in 1..=300u64 {
+            let mut rng = Rng::new(seed);
+            let budget = 1 + rng.below(4000);
+            let count = rng.below(40);
+            let mut items: Vec<Vec<u8>> = Vec::with_capacity(count);
+            for _ in 0..count {
+                let len = rng.below(1500);
+                items.push(rng.bytes(len));
+            }
+            let chunks = chunk_by_size(items.clone(), budget, Vec::len);
+            assert_eq!(chunks.concat(), items, "seed {seed}");
+            for chunk in &chunks {
+                assert!(!chunk.is_empty(), "seed {seed}: an empty chunk");
+                let used: usize = chunk.iter().map(|i| i.len() + 9).sum();
+                // Only an item that is over the budget by itself may exceed it.
+                assert!(
+                    used <= budget || chunk.len() == 1,
+                    "seed {seed}: {used} bytes in a chunk of {} items, budget {budget}",
+                    chunk.len()
+                );
+            }
+        }
+    }
+
+    /// One valid encoded message of every kind.
+    fn sample_messages() -> Vec<Vec<u8>> {
+        let owner = SigningKey::generate();
+        let member = SigningKey::generate();
+        let group = group_id_for("wire-mutate");
+        let mut state = AuthState::empty_for(group);
+        state.create_group(&owner, group).unwrap();
+        state
+            .add_member(&owner, group, me(&member), AuthRole::Writer)
+            .unwrap();
+
+        let mut clock = crate::clock::VectorClock::new();
+        clock.increment(&owner.verifying_key().to_hex());
+        let announce = Announce::sign(
+            &owner,
+            group,
+            "aa".repeat(32),
+            "bb".repeat(32),
+            clock,
+            chrono::Utc::now(),
+        );
+        let key = [0x5au8; crate::crypto::KEY_LEN];
+        let ids = [me(&member)];
+        let chunks =
+            rotation::build_chunks(&owner, group, 2, &key, &ids, rotation::ENVELOPES_PER_CHUNK)
+                .unwrap();
+        let view = vec![(me(&owner), 1_800_000_000)];
+        let presence = Presence::sign(&member, group, 1_800_000_000, view);
+        let settings = SignedSettings::sign(&owner, group, 1, Some(30 * crate::settings::DAY));
+
+        let mut out = auth_ops_messages(&state).unwrap();
+        out.push(encode(ShareMsg::Announce(announce)).unwrap());
+        for chunk in chunks {
+            out.push(encode(ShareMsg::KeyRotation(chunk)).unwrap());
+        }
+        out.push(encode(ShareMsg::Presence(presence)).unwrap());
+        out.push(encode(ShareMsg::Settings(settings)).unwrap());
+        out
+    }
+
+    /// Gossip bytes come from any node on the topic. Whatever they are,
+    /// `decode` returns: a message or `None`, never a panic and never an
+    /// allocation past the decode limit.
+    #[test]
+    fn mutated_messages_never_panic_the_decoder() {
+        let samples = sample_messages();
+        for bytes in &samples {
+            assert!(decode(bytes).is_some(), "a sample does not decode");
+        }
+        for seed in 1..=3000u64 {
+            let mut rng = Rng::new(seed);
+            let mut bytes = rng.pick(&samples).clone();
+            match rng.below(4) {
+                // Flip one bit.
+                0 => {
+                    let i = rng.below(bytes.len());
+                    let bit = rng.below(8);
+                    bytes[i] ^= 1u8 << bit;
+                }
+                // Overwrite a short run with noise.
+                1 => {
+                    let i = rng.below(bytes.len());
+                    let n = 1 + rng.below(8);
+                    let noise = rng.bytes(n);
+                    for (dst, src) in bytes[i..].iter_mut().zip(noise) {
+                        *dst = src;
+                    }
+                }
+                // Cut it short.
+                2 => {
+                    let keep = rng.below(bytes.len());
+                    bytes.truncate(keep);
+                }
+                // Noise behind a valid version byte.
+                _ => {
+                    let len = 1 + rng.below(200);
+                    bytes = rng.bytes(len);
+                    bytes[0] = WIRE_VERSION;
+                }
+            }
+            let _ = decode(&bytes);
+            let _ = foreign_version(&bytes);
+        }
     }
 }

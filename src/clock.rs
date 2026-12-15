@@ -14,9 +14,29 @@ pub enum ClockOrdering {
     Concurrent,
 }
 
+/// Key of the clock entry that holds the share's clock generation
+/// (`clockgen.rs`). Not a peer id, so it can't collide with one; absent in
+/// generation 0, so clocks from before generations are unchanged.
+pub const GENERATION_KEY: &str = "generation";
+
 impl VectorClock {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty clock in `generation`.
+    pub fn in_generation(generation: u64) -> Self {
+        let mut clock = Self::new();
+        if generation > 0 {
+            clock.0.insert(GENERATION_KEY.to_string(), generation);
+        }
+        clock
+    }
+
+    /// The generation this clock is in: 0 unless the share's clocks were
+    /// reset. Two clocks are only compared within one generation.
+    pub fn generation(&self) -> u64 {
+        self.0.get(GENERATION_KEY).copied().unwrap_or(0)
     }
 
     pub fn increment(&mut self, peer: &str) {
@@ -109,5 +129,109 @@ mod tests {
         assert_eq!(b.0.get("p1"), Some(&2));
         assert_eq!(b.0.get("p2"), Some(&1));
         assert_eq!(b.0.get("p3"), Some(&1));
+    }
+
+    #[test]
+    fn a_clock_carries_its_generation_through_edits_and_merges() {
+        assert_eq!(VectorClock::new().generation(), 0);
+        assert_eq!(VectorClock::in_generation(0), VectorClock::new());
+        let mut a = VectorClock::in_generation(3);
+        let mut b = VectorClock::in_generation(3);
+        assert_eq!(a.generation(), 3);
+        assert_eq!(a.compare(&b), ClockOrdering::Equal);
+        a.increment("p1");
+        b.increment("p2");
+        assert_eq!(a.compare(&b), ClockOrdering::Concurrent);
+        a.merge(&b);
+        assert_eq!(a.generation(), 3);
+        assert_eq!(a.compare(&b), ClockOrdering::SelfDominates);
+    }
+
+    use crate::testrand::Rng;
+
+    /// A clock over a few peers with small counters, so that equal, ordered
+    /// and concurrent pairs all come up. No zero entries: an absent peer and
+    /// a zero compare `Equal` but are not the same map.
+    fn random_clock(rng: &mut Rng) -> VectorClock {
+        let mut c = VectorClock::new();
+        for peer in ["p1", "p2", "p3", "p4"] {
+            let n = rng.below(4) as u64;
+            if n > 0 {
+                c.0.insert(peer.to_string(), n);
+            }
+        }
+        c
+    }
+
+    #[test]
+    fn merge_is_commutative_associative_and_idempotent() {
+        for seed in 1..=500u64 {
+            let mut rng = Rng::new(seed);
+            let a = random_clock(&mut rng);
+            let b = random_clock(&mut rng);
+            let c = random_clock(&mut rng);
+
+            let mut ab = a.clone();
+            ab.merge(&b);
+            let mut ba = b.clone();
+            ba.merge(&a);
+            assert_eq!(ab, ba, "seed {seed}");
+
+            let mut ab_c = ab.clone();
+            ab_c.merge(&c);
+            let mut bc = b.clone();
+            bc.merge(&c);
+            let mut a_bc = a.clone();
+            a_bc.merge(&bc);
+            assert_eq!(ab_c, a_bc, "seed {seed}");
+
+            let mut aa = a.clone();
+            aa.merge(&a);
+            assert_eq!(aa, a, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn compare_is_mirrored_and_a_merge_is_never_behind_its_inputs() {
+        for seed in 1..=500u64 {
+            let mut rng = Rng::new(seed);
+            let a = random_clock(&mut rng);
+            let b = random_clock(&mut rng);
+
+            let mirrored = match a.compare(&b) {
+                ClockOrdering::Equal => ClockOrdering::Equal,
+                ClockOrdering::SelfDominates => ClockOrdering::OtherDominates,
+                ClockOrdering::OtherDominates => ClockOrdering::SelfDominates,
+                ClockOrdering::Concurrent => ClockOrdering::Concurrent,
+            };
+            assert_eq!(b.compare(&a), mirrored, "seed {seed}");
+            let equal = a.compare(&b) == ClockOrdering::Equal;
+            assert_eq!(equal, a == b, "seed {seed}");
+
+            let mut merged = a.clone();
+            merged.merge(&b);
+            for input in [&a, &b] {
+                let order = merged.compare(input);
+                assert!(
+                    order == ClockOrdering::Equal || order == ClockOrdering::SelfDominates,
+                    "seed {seed}: the merge is {order:?} against an input"
+                );
+            }
+
+            // An edit on top of the merge dominates both inputs: this is
+            // what lets the loser of a concurrent pair converge
+            // (`daemon::judge`).
+            merged.increment("p1");
+            assert_eq!(
+                merged.compare(&a),
+                ClockOrdering::SelfDominates,
+                "seed {seed}"
+            );
+            assert_eq!(
+                merged.compare(&b),
+                ClockOrdering::SelfDominates,
+                "seed {seed}"
+            );
+        }
     }
 }

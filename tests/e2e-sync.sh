@@ -119,6 +119,19 @@ rm "$ROOT_A/docs/blob.bin"
 wait_for "deletion is applied at B" test ! -e "$ROOT_B/docs/blob.bin"
 wait_for "trees agree after the deletion" same_tree
 
+info "A path that changes kind"
+# new/deeper/file.txt is on both sides. Swapped quickly, so A publishes the
+# change as one version where it can; either way B has to end up the same.
+rm -r "$ROOT_A/new"
+echo "now a file" > "$ROOT_A/new"
+wait_for "a folder that became a file arrives at B" test -f "$ROOT_B/new"
+wait_for "trees agree after the folder became a file" same_tree
+rm "$ROOT_A/new"
+mkdir -p "$ROOT_A/new/again"
+echo "a folder again" > "$ROOT_A/new/again/f.txt"
+wait_for "a file that became a folder arrives at B" test -f "$ROOT_B/new/again/f.txt"
+wait_for "trees agree after the file became a folder" same_tree
+
 info "Fetching a ${BIG_MB} MiB file while its provider stalls"
 fetches_before="$(count "fetching a large file" "$LOG_B")"
 applied_before="$(count "applied remote version" "$LOG_B")"
@@ -180,7 +193,31 @@ ok "same.txt has '$winner'; the conflict copy has the losing '$copy'"
 if find "$ROOT_A" "$ROOT_B" -name '*.peerdup-tmp' | grep -q .; then
     fail "staging files left in a share root"
 fi
+# Fetched versions are staged under .peerdup/staging and moved from there.
+for r in "$ROOT_A" "$ROOT_B"; do
+    if [ -d "$r/.peerdup/staging" ] && find "$r/.peerdup/staging" -mindepth 1 | grep -q .; then
+        fail "a staging directory was left in $r/.peerdup/staging"
+    fi
+done
 ok "no staging files left behind"
+
+info "Resetting the share's clocks"
+# A is the Owner. Its daemon runs without D-Bus here, so the reset is made
+# with the daemon stopped and taken up when it starts.
+kill -TERM "$PID_A"; wait "$PID_A" 2>/dev/null || true; PID_A=""
+"$BIN" --data-dir "$DATA_A" share-reset-clocks "$SHARE_ID" >/dev/null
+"$BIN" --data-dir "$DATA_A" serve --no-dbus >>"$LOG_A" 2>&1 & PID_A=$!
+wait_for "B takes up the new clock generation" grep -q "clocks were reset by an Owner" "$LOG_B"
+wait_for "A and B, with the same files, merge their new clocks" \
+    grep -q "has the same files as this node" "$LOG_A" "$LOG_B"
+echo "after the reset" > "$ROOT_A/after-reset.txt"
+wait_for "an edit made after the reset reaches B" grep -qx "after the reset" "$ROOT_B/after-reset.txt"
+echo "and back" > "$ROOT_B/after-reset-b.txt"
+wait_for "and one made on B reaches A" grep -qx "and back" "$ROOT_A/after-reset-b.txt"
+wait_for "trees agree after the reset" same_tree
+[ "$(copies_in "$ROOT_A")" -eq 1 ] && [ "$(copies_in "$ROOT_B")" -eq 1 ] \
+    || fail "the reset made conflict copies of files that were the same"
+ok "no conflict copies from the reset"
 
 for p in $PID_A $PID_B; do
     kill -0 "$p" 2>/dev/null || fail "a daemon exited early"

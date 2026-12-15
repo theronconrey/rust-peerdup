@@ -298,8 +298,13 @@ impl Daemon1Iface {
         let Some(state) = state else {
             return Ok(Vec::new());
         };
-        let mut peers: Vec<(String, u64)> =
-            state.clock.0.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let mut peers: Vec<(String, u64)> = state
+            .clock
+            .0
+            .iter()
+            .filter(|(k, _)| k.as_str() != crate::clock::GENERATION_KEY)
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
         peers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         Ok(peers)
     }
@@ -316,6 +321,21 @@ impl Daemon1Iface {
             .map_err(|_| zbus::fdo::Error::Failed("share task dropped reply".to_string()))?
             .map_err(fdo_err)?;
         Ok(new_epoch)
+    }
+
+    /// Start the share's version clocks again in a new generation. Owners
+    /// only. Returns the new generation; the share task tells the members
+    /// on its next announce tick.
+    async fn share_reset_clocks(&self, id: &str) -> zbus::fdo::Result<u64> {
+        let tx = self.share_sender(id).await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(ShareCommand::ResetClocks { reply: reply_tx })
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("share task no longer running".to_string()))?;
+        reply_rx
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("share task dropped reply".to_string()))?
+            .map_err(fdo_err)
     }
 
     /// Set a share's idle timeout in seconds; 0 turns it off. Owners

@@ -11,7 +11,7 @@
 //! local edits at all.
 
 use crate::auth::{AuthRole, AuthState, MemberId};
-use crate::clock::VectorClock;
+use crate::clock::{VectorClock, GENERATION_KEY};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use p2panda_core::{Signature, SigningKey, VerifyingKey};
@@ -125,7 +125,8 @@ impl Announce {
             ));
         }
         for (peer, &value) in &self.clock.0 {
-            if !is_peer_id_hex(peer) {
+            // The clock's generation travels as an entry of its own.
+            if peer != GENERATION_KEY && !is_peer_id_hex(peer) {
                 return Err(anyhow!("clock key {peer:?} is not a peer id"));
             }
             if value > MAX_CLOCK_VALUE {
@@ -156,10 +157,25 @@ impl Announce {
             return Err(anyhow!("signature does not verify"));
         }
         match auth_state.role_of(group_id, MemberId(*key.as_bytes())) {
-            Some(AuthRole::Owner) | Some(AuthRole::Writer) => Ok(()),
-            Some(AuthRole::Reader) => Err(anyhow!("announce from a Reader")),
-            None => Err(anyhow!("announce from a non-member")),
+            Some(AuthRole::Owner) | Some(AuthRole::Writer) => {}
+            Some(AuthRole::Reader) => return Err(anyhow!("announce from a Reader")),
+            None => return Err(anyhow!("announce from a non-member")),
         }
+        // A clock counts the edits of members. An entry for anyone else is
+        // made up: with enough of them no member could add its own
+        // (`MAX_CLOCK_ENTRIES`). Checked last, after the signature, so only
+        // a Writer's announce costs the lookup.
+        let known = auth_state.ever_members(group_id);
+        for peer in self.clock.0.keys().filter(|p| *p != GENERATION_KEY) {
+            let named = MemberId::from_hex(peer).map_err(|e| anyhow!("clock key {peer:?}: {e}"))?;
+            if !known.contains(&named) {
+                return Err(anyhow!(
+                    "clock names {peer}, which was never a member of this share \
+                     (if every announce fails this way, an Owner can run share-reset-clocks)"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -344,5 +360,40 @@ mod tests {
             "re-announces must not be byte-identical"
         );
         b.verify(&state, group).unwrap();
+    }
+
+    #[test]
+    fn a_clock_may_only_name_members_past_or_present() {
+        let (group, state, owner, writer, reader) = setup();
+        let mut clock = VectorClock::new();
+        // Every member's key is fine, a Reader's too (it may have been a
+        // Writer once), and so is the clock's generation.
+        for k in [&owner, &writer, &reader] {
+            clock.increment(&k.verifying_key().to_hex());
+        }
+        clock.0.insert(GENERATION_KEY.to_string(), 2);
+        signed_with(&owner, group, clock.clone(), Utc::now())
+            .verify(&state, group)
+            .unwrap();
+
+        let stranger = SigningKey::generate();
+        clock.increment(&stranger.verifying_key().to_hex());
+        let err = signed_with(&owner, group, clock, Utc::now())
+            .verify(&state, group)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("never a member"), "{err}");
+    }
+
+    #[test]
+    fn the_generation_entry_has_the_bound_of_any_clock_value() {
+        let (group, state, owner, _, _) = setup();
+        let mut clock = VectorClock::new();
+        clock
+            .0
+            .insert(GENERATION_KEY.to_string(), MAX_CLOCK_VALUE + 1);
+        assert!(signed_with(&owner, group, clock, Utc::now())
+            .verify(&state, group)
+            .is_err());
     }
 }

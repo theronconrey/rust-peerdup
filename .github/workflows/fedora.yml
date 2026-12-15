@@ -42,6 +42,11 @@ jobs:
       - name: Install build dependencies
         run: dnf -y builddep rust-peerdup.spec
 
+      # CLAUDE.md and INTEGRATION_NOTES.md name nothing that is gone from
+      # the tree (CONTRIBUTING.md, section 7).
+      - name: Notes check
+        run: tests/check-notes.sh
+
       # Fedora's Rust, not rustup's: this is the compiler the RPM is built with.
       - name: Code checks
         run: |

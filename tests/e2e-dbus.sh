@@ -148,7 +148,7 @@ INTROSPECT=$(busctl --user introspect "${DBUS_NAME}" /org/peerdup/Daemon1 2>&1) 
     || fail "introspect failed: $INTROSPECT"
 
 for method in Whoami ShareList ShareAdd ShareJoin ShareInvite ShareRevoke \
-              ShareMembers SharePeers ShareRotateKey ShareRemove \
+              ShareMembers SharePeers ShareRotateKey ShareResetClocks ShareRemove \
               ShareSet ShareIdleTimeout ShareActivity SharePrune \
               ShareClock SharePruneIgnoringClock; do
     if ! echo "$INTROSPECT" | grep -q "\.${method} "; then

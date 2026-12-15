@@ -118,7 +118,8 @@ pub fn lane_of(msg: &ShareMsg) -> Lane {
         ShareMsg::Announce(_)
         | ShareMsg::AuthOps { .. }
         | ShareMsg::Presence(_)
-        | ShareMsg::Settings(_) => Lane::Content,
+        | ShareMsg::Settings(_)
+        | ShareMsg::ClockReset(_) => Lane::Content,
     }
 }
 
@@ -139,6 +140,7 @@ pub fn kind(msg: &ShareMsg) -> &'static str {
         ShareMsg::KeyRotation(_) => "key-rotation",
         ShareMsg::Presence(_) => "presence",
         ShareMsg::Settings(_) => "settings",
+        ShareMsg::ClockReset(_) => "clock-reset",
     }
 }
 
@@ -288,6 +290,7 @@ mod tests {
             ShareMsg::KeyRotation(rot),
             ShareMsg::Presence(Presence::sign(owner, group, 1_800_000_000, vec![])),
             ShareMsg::Settings(SignedSettings::sign(owner, group, 1, None)),
+            ShareMsg::ClockReset(crate::clockgen::ClockReset::sign(owner, group, 1)),
         ]
     }
 
@@ -310,7 +313,7 @@ mod tests {
                     assert_eq!(lane_of(&msg), Lane::Content);
                     assert!(lobby_accepts(&msg));
                 }
-                "announce" | "presence" | "settings" => {
+                "announce" | "presence" | "settings" | "clock-reset" => {
                     assert_eq!(lane_of(&msg), Lane::Content, "{k}");
                     assert!(!lobby_accepts(&msg), "{k} must not be taken from the lobby");
                 }

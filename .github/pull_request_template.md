@@ -14,6 +14,7 @@
 - [ ] Works with SELinux enforcing
 - [ ] Unit changes pass `systemd-analyze security --user` review
 - [ ] Non-obvious crate behavior is written up in `INTEGRATION_NOTES.md`
+- [ ] Notes about code this PR removes or replaces are moved to `HISTORY.md` or rewritten; `tests/check-notes.sh` passes
 - [ ] Wire or on-disk format changes are called out below
 - [ ] Commits are signed off (`git commit -s`)
 

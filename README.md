@@ -24,9 +24,14 @@ side rather than replacing it, for two reasons:
    single codebase that compiles for all three is easier to ship than
    per-platform variants.
 
-The Python `peerdup` keeps moving on its own track; this repo is free to
-make different design calls (e.g. iroh-blobs instead of libtorrent, p2panda
-instead of a custom transport).
+This repo makes different design calls (iroh-blobs instead of libtorrent,
+p2panda instead of a registry), and it has no registry or relay of its own
+to run. What the Python `peerdup` gives a user (shares by name, `status`
+and `watch`, a top-bar extension) is the measure for this one, and mostly
+isn't here yet: see "Scope" in [`ROADMAP.md`](ROADMAP.md).
+
+A share is for your own machines and people you trust: members are
+trusted until they are revoked or leave ([`SECURITY.md`](SECURITY.md)).
 
 ## Status
 
@@ -191,6 +196,19 @@ rust-peerdup share-members <share-id>                    # shows the timeout and
 rust-peerdup share-prune <share-id> --idle 60d           # lists, asks, removes in one batch
 ```
 
+If a share stops syncing and every announce in the log is refused with
+"above the limit" or "never a member", its version clocks have been driven
+to their limit (a Writer can do that). An Owner starts them again; revoke
+that Writer first:
+
+```bash
+rust-peerdup share-reset-clocks <share-id>               # Owners only
+```
+
+Every member keeps its files. Members whose files are the same carry on
+without copying anything; where they differ, the newer version wins and
+the other side's changes are kept as conflict copies.
+
 Durations are a number and `d`, `w`, `m` (30 days) or `y`. Invites carry
 the timeout, and `share-join` prints it. What last-seen times reveal, and
 what a member can and can't do with them, is in `SECURITY.md`.
@@ -231,7 +249,17 @@ churn — the container test rig depends on this.
 ```
 src/
 ├── main.rs           CLI: parsing, dispatch
-├── daemon.rs         DaemonRuntime, per-share sync_loop, JoinSet, ShareCommand dispatch
+├── daemon/           The running daemon; everything in it is reached as daemon::name
+│   ├── mod.rs        DaemonRuntime, serve, start and stop, one task per share
+│   ├── sync.rs       The per-share loop: its state (ShareLoop), one method per event
+│   ├── versions.rs   A share's version state; judging a remote version
+│   ├── fetch.rs      Fetching a version and committing it into the share root
+│   ├── gossip.rs     Reading a share's topics, publishing to them
+│   ├── keys.rs       Taking in key rotations
+│   ├── membership.rs Applying membership ops, removals, the rotation after
+│   ├── commands.rs   ShareCommand: what the CLI and D-Bus ask a running share
+│   ├── leave.rs      Leaving a share; the tombstone
+│   └── tests.rs      Unit tests for all of the above
 ├── wire.rs           Gossip wire format v4: versioned bincode envelope, chunking
 ├── ipc.rs            org.peerdup.Daemon1 D-Bus interface (Phase 7)
 ├── client.rs         Thin DaemonClient wrapping zbus::Proxy (Phase 7)

@@ -475,4 +475,84 @@ mod tests {
         assert_eq!(raise_epoch_floor(td.path(), "s", 5).unwrap(), 5);
         assert_eq!(load_epoch_floor(td.path(), "s"), 5);
     }
+
+    /// The epoch header picks the key and everything after it is
+    /// authenticated, so no bit of a blob can change without `decrypt`
+    /// refusing it.
+    #[test]
+    fn any_single_bit_flip_makes_a_blob_undecryptable() {
+        use crate::testrand::Rng;
+        let ring = ring_with(3);
+        for seed in 1..=300u64 {
+            let mut rng = Rng::new(seed);
+            let len = rng.below(200);
+            let plaintext = rng.bytes(len);
+            let blob = encrypt(&ring, &plaintext).unwrap();
+            assert_eq!(decrypt(&ring, &blob).unwrap(), plaintext, "seed {seed}");
+
+            let mut bad = blob.clone();
+            let i = rng.below(bad.len());
+            let bit = rng.below(8);
+            bad[i] ^= 1u8 << bit;
+            assert!(
+                decrypt(&ring, &bad).is_err(),
+                "seed {seed}: bit {bit} of byte {i} flipped and the blob still decrypts"
+            );
+        }
+    }
+
+    /// `install_epoch_key` against a model of the keyring, over random
+    /// sequences of installs: the ring only ever grows by its next epoch,
+    /// and a key it holds never changes ("Encryption keys never delete").
+    #[test]
+    fn installs_only_append_and_never_change_a_key() {
+        use crate::testrand::Rng;
+        let share = "share-install-model";
+        for seed in 1..=20u64 {
+            let mut rng = Rng::new(seed);
+            let td = fresh_ring_on_disk(share);
+            let mut model: Vec<Key> = load_or_create_keyring(td.path(), share)
+                .unwrap()
+                .export_keys();
+            for _ in 0..30 {
+                let epoch = rng.below(model.len() + 3) as u64;
+                let mut key = [0u8; KEY_LEN];
+                key.copy_from_slice(&rng.bytes(KEY_LEN));
+                // Half the time, the key the ring already has for that epoch.
+                let held = (1..=model.len() as u64).contains(&epoch);
+                if held && rng.below(2) == 0 {
+                    key = model[(epoch - 1) as usize];
+                }
+
+                let current = model.len() as u64;
+                let outcome = install_epoch_key(td.path(), share, epoch, &key);
+                if epoch == 0 {
+                    assert!(outcome.is_err(), "seed {seed}: epoch 0 was accepted");
+                } else if epoch <= current {
+                    let expected = if model[(epoch - 1) as usize] != key {
+                        InstallOutcome::Conflict { epoch }
+                    } else if epoch == current {
+                        InstallOutcome::Idempotent
+                    } else {
+                        InstallOutcome::Stale
+                    };
+                    assert_eq!(outcome.unwrap(), expected, "seed {seed}");
+                } else if epoch == current + 1 {
+                    assert_eq!(outcome.unwrap(), InstallOutcome::Installed, "seed {seed}");
+                    model.push(key);
+                } else {
+                    let expected = InstallOutcome::Gap {
+                        have: current,
+                        got: epoch,
+                    };
+                    assert_eq!(outcome.unwrap(), expected, "seed {seed}");
+                }
+
+                let on_disk = load_or_create_keyring(td.path(), share)
+                    .unwrap()
+                    .export_keys();
+                assert_eq!(on_disk, model, "seed {seed}");
+            }
+        }
+    }
 }
