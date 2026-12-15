@@ -246,6 +246,9 @@ enum Cmd {
     },
     /// Print this daemon's identity public key.
     Whoami,
+    /// Show each share's state, how many of its other members are online,
+    /// and when its files last changed.
+    Status,
 }
 
 #[tokio::main]
@@ -398,6 +401,110 @@ async fn main() -> Result<()> {
             Some(dd) => cmd_whoami_direct(dd),
             None => cmd_whoami().await,
         },
+        Cmd::Status => match direct_dir {
+            Some(dd) => cmd_status_direct(dd),
+            None => cmd_status().await,
+        },
+    }
+}
+
+async fn cmd_status() -> Result<()> {
+    let client = client::DaemonClient::connect().await?;
+    let rows = client.status().await?;
+    let now = chrono::Utc::now().timestamp();
+    let mut lines = Vec::with_capacity(rows.len());
+    for (_id, name, path, state, why, others, online, changed_at) in rows {
+        lines.push(StatusLine {
+            name,
+            state: if why.is_empty() {
+                state
+            } else {
+                format!("{state}: {why}")
+            },
+            peers: format!("{online} of {others}"),
+            changed: format_ago(now, changed_at),
+            path,
+        });
+    }
+    print_status(lines);
+    Ok(())
+}
+
+/// With `--data-dir` nothing is asked of a daemon, so there is no state
+/// to show: only what is on disk.
+fn cmd_status_direct(data_dir: PathBuf) -> Result<()> {
+    eprintln!("--data-dir: no daemon is asked; showing what is on disk.");
+    let now = chrono::Utc::now().timestamp();
+    let leaving = tombstone::load_all(&data_dir);
+    let mut lines = Vec::new();
+    for c in share::load_all(&data_dir)? {
+        if leaving.iter().any(|(t, _)| t.share.id == c.id) {
+            continue;
+        }
+        let changed_at = share_state::load(&data_dir, &c.id)
+            .ok()
+            .flatten()
+            .map_or(0, |s| s.timestamp.timestamp());
+        lines.push(StatusLine {
+            name: c.name,
+            state: "-".to_string(),
+            peers: "-".to_string(),
+            changed: format_ago(now, changed_at),
+            path: c.root_path.display().to_string(),
+        });
+    }
+    print_status(lines);
+    Ok(())
+}
+
+/// One share as `status` prints it.
+struct StatusLine {
+    name: String,
+    state: String,
+    peers: String,
+    changed: String,
+    path: String,
+}
+
+fn print_status(mut lines: Vec<StatusLine>) {
+    if lines.is_empty() {
+        println!("No shares configured.");
+        return;
+    }
+    lines.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+    println!(
+        "{:<20} {:<18} {:<8} {:<10} PATH",
+        "NAME", "STATE", "PEERS", "CHANGED"
+    );
+    for l in lines {
+        let name = if l.name.is_empty() {
+            "-"
+        } else {
+            l.name.as_str()
+        };
+        println!(
+            "{:<20} {:<18} {:<8} {:<10} {}",
+            truncate(name, 20),
+            l.state,
+            l.peers,
+            l.changed,
+            l.path
+        );
+    }
+}
+
+/// How long ago `then` was, in the unit a person would say (Unix
+/// seconds; `then` 0 or less: never).
+fn format_ago(now: i64, then: i64) -> String {
+    if then <= 0 {
+        return "never".to_string();
+    }
+    let secs = (now - then).max(0);
+    match secs {
+        0..=59 => "just now".to_string(),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86_399 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86_400),
     }
 }
 
@@ -1506,6 +1613,23 @@ mod cli_tests {
                 panic!("non-ASCII {c:?} in help text:\n{text}");
             }
         }
+    }
+
+    #[test]
+    fn how_long_ago_is_said_in_the_unit_a_person_would_use() {
+        use super::format_ago;
+        let now = 1_800_000_000;
+        assert_eq!(format_ago(now, 0), "never");
+        assert_eq!(format_ago(now, now), "just now");
+        assert_eq!(format_ago(now, now - 59), "just now");
+        assert_eq!(format_ago(now, now - 60), "1m ago");
+        assert_eq!(format_ago(now, now - 3599), "59m ago");
+        assert_eq!(format_ago(now, now - 3600), "1h ago");
+        assert_eq!(format_ago(now, now - 86_399), "23h ago");
+        assert_eq!(format_ago(now, now - 86_400), "1d ago");
+        assert_eq!(format_ago(now, now - 30 * 86_400), "30d ago");
+        // A version stamped by a clock ahead of ours isn't in the future.
+        assert_eq!(format_ago(now, now + 500), "just now");
     }
 
     #[test]

@@ -576,6 +576,19 @@ Ciphertext lives in the iroh-blobs store, not in the share root (see
 "Transport: iroh-blobs"). The layout from before that, a ciphertext copy
 under `<root>/.peerdup/encrypted/`, is in HISTORY.md.
 
+### Status: what the words mean
+`status` shows one word per share (`daemon::sync_state`). `syncing`:
+a fetch is running, or a local change is about to be published.
+`waiting for a key`: a local change can't be published because the
+keyring is behind the epoch the membership requires, or a member left
+and no Owner has made the next key yet. `synced`: neither. A share that
+has just joined and heard no announce yet has nothing to fetch and says
+`synced`; that is a known simplification, not a claim that it has the
+files. PEERS counts the share's other members with an open connection
+through the gate (`Access::connected`), the same test the idle timeout
+uses for "online"; a member reachable only through another member
+counts as not online.
+
 ### Trust: members are trusted (decided Dec 8, 2026)
 Who the encryption and the membership log defend against: everyone who is
 not a member, and members after they are revoked or leave. Not members

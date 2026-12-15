@@ -124,6 +124,14 @@ info "Starting both daemons"
 
 wait_for "A's files arrive at B" same_tree
 
+# With --data-dir no daemon is asked: `status` says so and shows what is
+# on disk, which by now includes when the share last changed.
+"$BIN" --data-dir "$DATA_B" status >"$SCRATCH/status.out" 2>"$SCRATCH/status.err"
+grep -q "no daemon is asked" "$SCRATCH/status.err" || fail "status --data-dir doesn't say it asked no daemon"
+grep -Eq "^$NAME +- +- +(just now|[0-9]+m ago) +$ROOT_B\$" "$SCRATCH/status.out" \
+    || { cat "$SCRATCH/status.out"; fail "status --data-dir doesn't show the share"; }
+ok "status without a daemon shows what is on disk"
+
 info "Editing on B"
 echo "edited on B" >> "$ROOT_B/hello.txt"
 wait_for "B's edit arrives at A" grep -q "edited on B" "$ROOT_A/hello.txt"

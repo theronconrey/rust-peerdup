@@ -147,7 +147,7 @@ ok "daemon process is alive"
 INTROSPECT=$(busctl --user introspect "${DBUS_NAME}" /org/peerdup/Daemon1 2>&1) \
     || fail "introspect failed: $INTROSPECT"
 
-for method in Whoami ShareList ShareAdd ShareJoin ShareJoinAs ShareInvite ShareRevoke \
+for method in Whoami Status ShareList ShareAdd ShareJoin ShareJoinAs ShareInvite ShareRevoke \
               ShareMembers SharePeers ShareRotateKey ShareResetClocks ShareRemove \
               ShareSet ShareIdleTimeout ShareActivity SharePrune \
               ShareClock SharePruneIgnoringClock; do

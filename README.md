@@ -138,6 +138,18 @@ journalctl --user -u rust-peerdup -f  # watch sync events live
 
 Edits in either share root propagate within ~1–2 seconds.
 
+`rust-peerdup status` shows how each share is doing:
+
+```
+NAME                 STATE              PEERS    CHANGED    PATH
+mydemo               synced             1 of 1   5m ago     /home/you/Sync/mydemo
+```
+
+STATE is `synced`, `syncing`, `waiting for a key` (a member was removed
+and the key that follows isn't here yet; local changes go out when it
+is), or `problem:` with the reason. PEERS is how many of the share's
+other members are connected to this machine now.
+
 Every command that takes a share takes its name (`share-members mydemo`).
 The name is a label for people: the share's id and gossip topic come from
 a random secret, which the invite carries, so two machines can each have

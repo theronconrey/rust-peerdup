@@ -42,6 +42,7 @@ mod gossip;
 mod keys;
 mod leave;
 mod membership;
+mod status;
 mod sync;
 mod versions;
 
@@ -51,6 +52,7 @@ use gossip::*;
 use keys::*;
 pub use leave::*;
 pub use membership::*;
+pub use status::*;
 use sync::*;
 use versions::*;
 

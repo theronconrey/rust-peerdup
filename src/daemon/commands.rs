@@ -29,6 +29,11 @@ pub enum ShareCommand {
     Members {
         reply: oneshot::Sender<Result<Vec<(MemberId, AuthRole)>>>,
     },
+    /// The share's status, for a person. Answered by the share loop
+    /// itself (`ShareLoop::on_command`), which holds what it is made from.
+    Status {
+        reply: oneshot::Sender<Result<ShareStatus>>,
+    },
     /// Set the share's idle timeout (`None`: off). Owners only.
     SetIdleTimeout {
         secs: Option<u64>,
@@ -197,6 +202,11 @@ pub(super) async fn handle_share_command(
             let _ = reply.send(Ok(members));
             AfterCommand::Continue
         }
+        ShareCommand::Status { reply } => {
+            // `ShareLoop::on_command` answers this before it gets here.
+            let _ = reply.send(Err(anyhow!("status is answered by the share loop")));
+            AfterCommand::Continue
+        }
         ShareCommand::Leave { reply } => {
             let notices = access.removal_notices();
             let result = leave_share(data_dir, config, identity, auth_state).map(|_| ());
@@ -241,6 +251,9 @@ pub(super) fn reply_while_leaving(cmd: ShareCommand, share_id: &str) -> bool {
             let _ = reply.send(Err(leaving()));
         }
         ShareCommand::Members { reply } => {
+            let _ = reply.send(Err(leaving()));
+        }
+        ShareCommand::Status { reply } => {
             let _ = reply.send(Err(leaving()));
         }
         ShareCommand::Leave { reply } => {

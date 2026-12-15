@@ -51,6 +51,10 @@ impl DaemonClient {
         self.call_no_args("ShareList").await
     }
 
+    pub async fn status(&self) -> Result<Vec<crate::daemon::StatusRow>> {
+        self.call_no_args("Status").await
+    }
+
     pub async fn share_add(&self, name: &str, path: &Path, role: &str) -> Result<String> {
         let path_str = path.to_string_lossy().into_owned();
         self.proxy

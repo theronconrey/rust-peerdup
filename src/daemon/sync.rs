@@ -834,9 +834,39 @@ impl ShareLoop {
         }
     }
 
+    /// What a person is told about this share now (`status.rs`).
+    async fn status(&mut self) -> ShareStatus {
+        let have = self.ctx.key.read().await.current_epoch();
+        let members: Vec<MemberId> = self
+            .auth_state
+            .members(self.ctx.group_id)
+            .into_iter()
+            .map(|(m, _)| m)
+            .collect();
+        let (others, online) = others_online(&members, &self.access.connected(), self.ctx.me);
+        ShareStatus {
+            state: sync_state(
+                self.fetch.is_some(),
+                self.held_back,
+                epochs::may_encrypt(have, self.required),
+                self.gap_since.is_some(),
+            ),
+            others,
+            online,
+            changed_at: self.state.as_ref().map(|s| s.timestamp.timestamp()),
+        }
+    }
+
     /// A command from the CLI or D-Bus. On `Exit` the share is already out of
     /// the gate; on `Leave` the caller hands over to `leave`.
     async fn on_command(&mut self, cmd: ShareCommand) -> AfterCommand {
+        let cmd = match cmd {
+            ShareCommand::Status { reply } => {
+                let _ = reply.send(Ok(self.status().await));
+                return AfterCommand::Continue;
+            }
+            other => other,
+        };
         let after = handle_share_command(
             cmd,
             &self.access,

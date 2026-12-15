@@ -214,6 +214,17 @@ machine for new shares (`sharename::refuse_taken` in `share-add` and
 derive anything from it. `share-list` prints NAME, ID, ROLE, PATH; the
 test scripts read the id from the second column.
 
+### What a person is told about a share
+`rust-peerdup status` and D-Bus `Status` (`daemon/status.rs`). The state
+is one of `synced`, `syncing`, `waiting for a key`, or `problem` for a
+share that isn't running; the strings are part of the interface, so
+don't reword them (`paused` is added with pause and resume). `sync_state`
+decides the word from four facts and `ShareLoop::status` gathers them;
+a new reason to show a state goes into `sync_state` with a test. The
+loop answers `ShareCommand::Status` itself, since only it holds those
+facts; `Status` gives a share three seconds and reports `problem: busy`
+past that, so a share stuck in a long step can't hang the command.
+
 ## How to build, test, run
 
 ```bash
