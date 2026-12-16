@@ -111,6 +111,21 @@ struct ShareLoop {
     /// memo was built under.
     refused: HashSet<String>,
     refused_under: u64,
+
+    // Watchers (`status.rs`): where events go, and what was already told.
+    events: Events,
+    told: Told,
+}
+
+/// A share's members, in the order of their keys.
+fn sorted_members(auth_state: &AuthState, group_id: MemberId) -> Vec<MemberId> {
+    let mut members: Vec<MemberId> = auth_state
+        .members(group_id)
+        .into_iter()
+        .map(|(m, _)| m)
+        .collect();
+    members.sort();
+    members
 }
 
 /// Bidirectional sync. Both peers run this for the same share.
@@ -135,6 +150,7 @@ pub(super) async fn sync_loop(
     mut auth_state: AuthState,
     pending_rotations: Vec<SignedRotation>,
     mut cmd_rx: mpsc::Receiver<ShareCommand>,
+    events: Events,
 ) -> Result<()> {
     let root = config.root_path.clone();
     tokio::fs::create_dir_all(&root)
@@ -335,6 +351,11 @@ pub(super) async fn sync_loop(
     let held_back = state.is_none();
     let republished_at: u64 = state.as_ref().map_or(0, |s| s.epoch);
     let required = required_now(&auth_state, epoch_floor);
+    let told = Told::starting(
+        sorted_members(&auth_state, group_id),
+        auth_state.ops().len(),
+        state.as_ref(),
+    );
 
     let mut this = ShareLoop {
         ctx,
@@ -378,6 +399,8 @@ pub(super) async fn sync_loop(
         republished_at,
         refused: HashSet::new(),
         refused_under: required,
+        events,
+        told,
     };
 
     loop {
@@ -567,6 +590,65 @@ impl ShareLoop {
             {
                 self.state = Some(s);
             }
+        }
+        self.tell().await;
+    }
+
+    /// The share's state in a word, now (`sync_state`).
+    async fn sync_state_now(&mut self) -> SyncState {
+        let have = self.ctx.key.read().await.current_epoch();
+        sync_state(
+            self.fetch.is_some(),
+            self.held_back,
+            epochs::may_encrypt(have, self.required),
+            self.gap_since.is_some(),
+        )
+    }
+
+    /// Tell whoever is watching what changed since the last pass: the
+    /// state, who joined or went, and conflict copies that appeared.
+    /// Runs at the end of `housekeeping`, so after every event.
+    async fn tell(&mut self) {
+        let state = self.sync_state_now().await;
+        let (id, name) = (&self.ctx.config.id, &self.ctx.config.name);
+        if self.told.state != Some(state) {
+            self.told.state = Some(state);
+            let _ = self.events.send(ShareEvent::State {
+                id: id.clone(),
+                name: name.clone(),
+                state,
+            });
+        }
+        let auth_ops = self.auth_state.ops().len();
+        if auth_ops != self.told.auth_ops {
+            let members = sorted_members(&self.auth_state, self.ctx.group_id);
+            for (member, joined) in member_changes(&self.told.members, &members) {
+                let _ = self.events.send(ShareEvent::Member {
+                    id: id.clone(),
+                    name: name.clone(),
+                    member: member.to_hex(),
+                    joined,
+                });
+            }
+            self.told.members = members;
+            self.told.auth_ops = auth_ops;
+        }
+        let version = self.state.as_ref().map(|s| s.version_hash.as_str());
+        if version != self.told.version.as_deref() {
+            let conflicts = self
+                .state
+                .as_ref()
+                .map(|s| conflict_copies(&s.manifest))
+                .unwrap_or_default();
+            for path in conflicts.difference(&self.told.conflicts) {
+                let _ = self.events.send(ShareEvent::Conflict {
+                    id: id.clone(),
+                    name: name.clone(),
+                    path: path.display().to_string(),
+                });
+            }
+            self.told.version = version.map(str::to_owned);
+            self.told.conflicts = conflicts;
         }
     }
 
@@ -836,21 +918,11 @@ impl ShareLoop {
 
     /// What a person is told about this share now (`status.rs`).
     async fn status(&mut self) -> ShareStatus {
-        let have = self.ctx.key.read().await.current_epoch();
-        let members: Vec<MemberId> = self
-            .auth_state
-            .members(self.ctx.group_id)
-            .into_iter()
-            .map(|(m, _)| m)
-            .collect();
+        let members = sorted_members(&self.auth_state, self.ctx.group_id);
         let (others, online) = others_online(&members, &self.access.connected(), self.ctx.me);
+        let state = self.sync_state_now().await;
         ShareStatus {
-            state: sync_state(
-                self.fetch.is_some(),
-                self.held_back,
-                epochs::may_encrypt(have, self.required),
-                self.gap_since.is_some(),
-            ),
+            state,
             others,
             online,
             changed_at: self.state.as_ref().map(|s| s.timestamp.timestamp()),

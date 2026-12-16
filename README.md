@@ -52,7 +52,7 @@ writing:
 | Members leave on their own (`share-leave`, an Owner rotates the key) | ✅ Done: `tests/e2e-leave.sh` |
 | Idle-member timeout (`--idle-timeout`, `share-set`, `share-prune`) | ⚠️ In review (PR #27): `tests/e2e-idle.sh` |
 | Write permission enforced on sync announces (readers, revoked members) | ✅ Done (signed announces) |
-| 7. D-Bus IPC surface | ⚠️ Partial: CLI talks to the daemon over `io.github.theronconrey.Peerdup1`; no signals yet |
+| 7. D-Bus IPC surface | ⚠️ Partial: CLI talks to the daemon over `io.github.theronconrey.Peerdup1`, which sends signals; no introspection file or stability policy yet |
 | 6a. Transport: iroh-blobs over iroh | ✅ Done (spike checks open) |
 | 6. Only members can connect (replaces the BitTorrent admission gate) | ✅ Done: a revoked member's open connections are closed, and blobs are served per share |
 | 7.5. Sync across networks | ⚠️ In progress: works via relays; conflict copies and random share topics done |
@@ -149,6 +149,22 @@ STATE is `synced`, `syncing`, `waiting for a key` (a member was removed
 and the key that follows isn't here yet; local changes go out when it
 is), or `problem:` with the reason. PEERS is how many of the share's
 other members are connected to this machine now.
+
+`rust-peerdup watch` starts with the same states and then prints a line,
+with the time, whenever something changes:
+
+```
+10:15:02 mydemo: synced
+10:17:40 mydemo: syncing
+10:17:41 mydemo: synced
+10:20:13 mydemo: 3f9a01bc joined
+10:31:55 mydemo: conflict copy: notes (conflict from 3f9a01bc 2026-12-16 103154 UTC).txt
+```
+
+A member is shown by the start of its key (`share-members` has the whole
+key). The same events are the D-Bus signals `ShareStateChanged`,
+`MemberChanged` and `Conflict`, for anything else that wants to follow
+along. `watch` needs the daemon; it doesn't work with `--data-dir`.
 
 Every command that takes a share takes its name (`share-members mydemo`).
 The name is a label for people: the share's id and gossip topic come from

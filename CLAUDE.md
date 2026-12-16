@@ -225,6 +225,20 @@ loop answers `ShareCommand::Status` itself, since only it holds those
 facts; `Status` gives a share three seconds and reports `problem: busy`
 past that, so a share stuck in a long step can't hang the command.
 
+### Telling watchers what changed
+At the end of every pass (`ShareLoop::tell`, called from `housekeeping`)
+a share's loop compares three things with what it last told (`Told`) and
+sends a `ShareEvent` for each difference: its state word, its members,
+and the conflict copies in its version. Events go into a broadcast
+channel (`DaemonRuntime::events`); `ipc::send_signals` turns them into
+the D-Bus signals `ShareStateChanged`, `MemberChanged` and `Conflict`,
+and `rust-peerdup watch` prints those. Something new to tell is a new
+comparison in `tell` and a new signal, never a send from inside a
+handler: that is what keeps one change from being told twice or not at
+all. Nobody may be listening (no session bus), so a send's result is
+ignored. A conflict copy is known by its name (`is_conflict_copy`, which
+a test ties to `conflict_copy_name`): change the name's format in both.
+
 ## How to build, test, run
 
 ```bash

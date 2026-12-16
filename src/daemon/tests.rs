@@ -1761,3 +1761,47 @@ fn the_others_online_are_members_with_a_connection_who_are_not_us() {
         (2, 2)
     );
 }
+
+#[test]
+fn watchers_hear_who_joined_and_who_went() {
+    let (a, b, c) = (MemberId([1; 32]), MemberId([2; 32]), MemberId([3; 32]));
+    assert!(member_changes(&[a, b], &[a, b]).is_empty());
+    assert_eq!(member_changes(&[a], &[a, b]), [(b, true)]);
+    assert_eq!(member_changes(&[a, b], &[a]), [(b, false)]);
+    // Both at once, in the order of the keys.
+    assert_eq!(member_changes(&[a, b], &[a, c]), [(b, false), (c, true)]);
+    assert_eq!(member_changes(&[], &[b, a]), [(a, true), (b, true)]);
+}
+
+#[test]
+fn a_conflict_copy_is_known_by_the_name_it_was_given() {
+    // What `conflict_copy_name` writes is what `is_conflict_copy` reads.
+    for rel in ["notes.txt", "a/b/notes.txt", ".bashrc", "no-extension"] {
+        let copy = conflict_copy_name(Path::new(rel), "abababab", at(), |_| false);
+        assert!(is_conflict_copy(&copy), "{copy:?}");
+        assert!(!is_conflict_copy(Path::new(rel)), "{rel}");
+    }
+    // A folder with such a name doesn't make its files conflict copies.
+    assert!(!is_conflict_copy(Path::new(
+        "old (conflict from abababab 2026-01-01 000000 UTC)/notes.txt"
+    )));
+
+    let mut v1 = files(&[("a.txt", b"1"), ("b.txt", b"2")]);
+    assert!(conflict_copies(&v1).is_empty());
+    let copy = conflict_copy_name(Path::new("a.txt"), "abababab", at(), |_| false);
+    v1.insert(copy.clone(), *blake3::hash(b"ours").as_bytes());
+    assert_eq!(conflict_copies(&v1), BTreeSet::from([copy.clone()]));
+
+    // A share that starts with a conflict copy has nothing to say about
+    // it; one that appears later is new.
+    let mut ours = state(v1.clone(), FileMap::new());
+    let told = Told::starting(Vec::new(), 0, Some(&ours));
+    assert_eq!(told.version.as_deref(), Some(ours.version_hash.as_str()));
+    assert!(told.state.is_none());
+    let second = conflict_copy_name(Path::new("b.txt"), "abababab", at(), |_| false);
+    ours.manifest
+        .insert(second.clone(), *blake3::hash(b"ours too").as_bytes());
+    let now = conflict_copies(&ours.manifest);
+    let new: Vec<&PathBuf> = now.difference(&told.conflicts).collect();
+    assert_eq!(new, [&second]);
+}

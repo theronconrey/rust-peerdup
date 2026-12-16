@@ -51,6 +51,12 @@ impl DaemonClient {
         self.call_no_args("ShareList").await
     }
 
+    /// The daemon's signals from now on. Ask for this before reading
+    /// `status`, so that nothing between the two is missed.
+    pub async fn signals(&self) -> Result<zbus::proxy::SignalStream<'static>> {
+        self.proxy.receive_all_signals().await.map_err(map_call_err)
+    }
+
     pub async fn status(&self) -> Result<Vec<crate::daemon::StatusRow>> {
         self.call_no_args("Status").await
     }
@@ -196,6 +202,88 @@ impl DaemonClient {
     }
 }
 
+/// One of the daemon's signals, as `watch` shows it. `share` is the
+/// share's name, or its id if it has none.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Signal {
+    State {
+        share: String,
+        state: String,
+    },
+    Member {
+        share: String,
+        member: String,
+        joined: bool,
+    },
+    Conflict {
+        share: String,
+        path: String,
+    },
+}
+
+fn share_label(id: String, name: String) -> String {
+    if name.is_empty() {
+        id
+    } else {
+        name
+    }
+}
+
+/// The signal in `msg`, if it is one of ours and reads as it should. A
+/// signal this build doesn't know (a newer daemon's) is skipped.
+pub fn signal_of(msg: &zbus::Message) -> Option<Signal> {
+    let header = msg.header();
+    let body = msg.body();
+    match header.member()?.as_str() {
+        "ShareStateChanged" => {
+            let (id, name, state): (String, String, String) = body.deserialize().ok()?;
+            Some(Signal::State {
+                share: share_label(id, name),
+                state,
+            })
+        }
+        "MemberChanged" => {
+            let (id, name, member, joined): (String, String, String, bool) =
+                body.deserialize().ok()?;
+            Some(Signal::Member {
+                share: share_label(id, name),
+                member,
+                joined,
+            })
+        }
+        "Conflict" => {
+            let (id, name, path): (String, String, String) = body.deserialize().ok()?;
+            Some(Signal::Conflict {
+                share: share_label(id, name),
+                path,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// What `watch` prints for a signal, after the time.
+pub fn watch_line(signal: &Signal) -> String {
+    match signal {
+        Signal::State { share, state } => format!("{share}: {state}"),
+        Signal::Member {
+            share,
+            member,
+            joined,
+        } => {
+            // The start of the key is how `share-members` rows are told
+            // apart at a glance; the whole key is there.
+            let short: String = member.chars().take(8).collect();
+            if *joined {
+                format!("{share}: {short} joined")
+            } else {
+                format!("{share}: {short} was removed")
+            }
+        }
+        Signal::Conflict { share, path } => format!("{share}: conflict copy: {path}"),
+    }
+}
+
 /// Map zbus call errors to actionable CLI messages. `ServiceUnknown` is
 /// the load-bearing case: it signals the activation `.service` file isn't
 /// installed (or has a typo), so the bus cannot start the daemon.
@@ -216,4 +304,42 @@ fn map_call_err(e: zbus::Error) -> anyhow::Error {
         }
     }
     anyhow::Error::new(e).context("D-Bus call failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_says_each_signal_in_a_line() {
+        let state = Signal::State {
+            share: "photos".into(),
+            state: "syncing".into(),
+        };
+        assert_eq!(watch_line(&state), "photos: syncing");
+        let key = "ab".repeat(32);
+        let joined = Signal::Member {
+            share: "photos".into(),
+            member: key.clone(),
+            joined: true,
+        };
+        assert_eq!(watch_line(&joined), "photos: abababab joined");
+        let gone = Signal::Member {
+            share: "photos".into(),
+            member: key,
+            joined: false,
+        };
+        assert_eq!(watch_line(&gone), "photos: abababab was removed");
+        let conflict = Signal::Conflict {
+            share: "photos".into(),
+            path: "a/b (conflict from abababab 2026-12-16 101500 UTC).txt".into(),
+        };
+        assert_eq!(
+            watch_line(&conflict),
+            "photos: conflict copy: a/b (conflict from abababab 2026-12-16 101500 UTC).txt"
+        );
+        // A share with no name goes by its id.
+        assert_eq!(share_label("aaaa1111".into(), String::new()), "aaaa1111");
+        assert_eq!(share_label("aaaa1111".into(), "photos".into()), "photos");
+    }
 }

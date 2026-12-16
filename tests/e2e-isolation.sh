@@ -167,6 +167,9 @@ wait_for "Y's file reaches C" has c-y "y from A" y.txt
 a_status() { viabus status | grep -Eq "^$1 +synced +$2 "; }
 wait_for "A's status: photos synced, 1 of 1 online" a_status photos "1 of 1"
 wait_for "A's status: albums synced, 2 of 2 online" a_status albums "2 of 2"
+# `watch` starts with where each share stands, then follows the signals.
+viabus watch >"$SCRATCH/watch.out" 2>&1 & PID[watch]=$!
+wait_for "watch shows where A's shares stand" grep -Eq "^[0-9:]{8} photos: synced\$" "$SCRATCH/watch.out"
 viabus status | grep -E "^photos " | grep -q " $(root a-x)\$" || { viabus status; fail "status doesn't end with the folder"; }
 z_hears_a() { exists c-z x.txt || exists c-z y.txt || [ "$(count c "received remote announce" "$Z")" -gt 0 ]; }
 never "anything of A's shares reaches C's own photos share" z_hears_a
@@ -176,6 +179,9 @@ heard_y_before="$(count b "received remote announce" "$Y")"
 viabus share-revoke "$Y" "$pub_b" >/dev/null || fail "revoking B from Y over D-Bus failed"
 viabus share-members "$Y" | grep -q "$pub_b" && fail "B is still a member of Y"
 ok "B is no longer a member of Y"
+wait_for "watch says B was removed from albums" \
+    grep -Eq "^[0-9:]{8} albums: ${pub_b:0:8} was removed\$" "$SCRATCH/watch.out"
+grep -q "photos: ${pub_b:0:8} was removed" "$SCRATCH/watch.out" && fail "watch says B was removed from photos too"
 echo "y after revoking B" > "$(root a-y)/y2.txt"
 wait_for "Y's new file reaches C" has c-y "y after revoking B" y2.txt
 a_moved_y() { [ "$(count a "moved the share's gossip to the new key's content topic" "$Y")" -gt 0 ]; }

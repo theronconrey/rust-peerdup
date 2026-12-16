@@ -28,7 +28,7 @@ use p2panda_net::iroh_endpoint::RelayUrl;
 use p2panda_net::iroh_mdns::MdnsDiscoveryMode;
 use p2panda_net::{AddressBook, Discovery, Endpoint, Gossip, MdnsDiscovery};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -107,6 +107,9 @@ pub struct DaemonRuntime {
     /// unexpected exits; the IPC layer pushes new tasks here on
     /// `ShareAdd`/`ShareJoin`.
     pub tasks: Arc<Mutex<JoinSet<Result<()>>>>,
+    /// What share loops tell whoever is watching (`status.rs`); the IPC
+    /// layer sends these on as D-Bus signals.
+    pub events: Events,
 }
 
 /// Bring up the panda layer, the blob store, and an empty runtime.
@@ -175,6 +178,7 @@ pub async fn start_runtime(
         access,
         shares: Arc::new(Mutex::new(HashMap::new())),
         tasks: Arc::new(Mutex::new(JoinSet::new())),
+        events: tokio::sync::broadcast::channel(EVENTS_KEPT).0,
     })
 }
 
@@ -310,6 +314,7 @@ pub async fn spawn_share_task(
     let identity = rt.identity.clone();
     let data_dir = rt.data_dir.clone();
     let shares = rt.shares.clone();
+    let events = rt.events.clone();
     let peer_id_hex = identity.verifying_key().to_hex();
     let share_id_for_ctx = config.id.clone();
 
@@ -328,6 +333,7 @@ pub async fn spawn_share_task(
             auth_state,
             pending_rotations,
             cmd_rx,
+            events,
         )
         .await
         .with_context(|| format!("share {share_id_for_ctx} failed"))
@@ -538,6 +544,7 @@ async fn run_share(
     auth_state: AuthState,
     pending_rotations: Vec<SignedRotation>,
     cmd_rx: mpsc::Receiver<ShareCommand>,
+    events: Events,
 ) -> Result<()> {
     // The share's lobby (`topics.rs`): derived from its topic secret
     // (never logged), or for a share made before ticket v4 from its topic
@@ -580,6 +587,7 @@ async fn run_share(
                 auth_state,
                 pending_rotations,
                 cmd_rx,
+                events,
             )
             .await
         }
