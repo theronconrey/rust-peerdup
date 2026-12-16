@@ -974,9 +974,9 @@ Rust and it'll auto-convert; the wire-name mismatch only bites if you
 rename existing methods.
 
 ### Activation file and how the bus picks it up
-`~/.local/share/dbus-1/services/org.peerdup.Daemon1.service` tells
+`~/.local/share/dbus-1/services/io.github.theronconrey.Peerdup1.service` tells
 `dbus-broker` (or classic `dbus-daemon`) "if anyone calls a method on
-`org.peerdup.Daemon1` and no one currently owns that name, start the
+`io.github.theronconrey.Peerdup1` and no one currently owns that name, start the
 process specified in `Exec=` and wait for it to claim the name." We
 delegate to `SystemdService=rust-peerdup.service` so the activation
 goes through the existing systemd user unit (so the unit's

@@ -2,7 +2,7 @@
 #
 # The per-user daemon. Shipped in /usr/lib/systemd/user by the RPM; install.sh
 # rewrites ExecStart for a ~/.local/bin install. The session bus starts it on
-# the first CLI call (org.peerdup.Daemon1.service), or enable it at login with
+# the first CLI call (io.github.theronconrey.Peerdup1.service), or enable it at login with
 #   systemctl --user enable --now rust-peerdup
 
 #
@@ -20,7 +20,7 @@ Documentation=man:rust-peerdup(1) https://github.com/theronconrey/rust-peerdup
 # claim it, and a daemon that can't claim it fails instead of running
 # without IPC.
 Type=dbus
-BusName=org.peerdup.Daemon1
+BusName=io.github.theronconrey.Peerdup1
 ExecStart=/usr/bin/rust-peerdup serve
 Restart=on-failure
 RestartSec=5

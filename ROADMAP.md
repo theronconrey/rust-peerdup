@@ -141,11 +141,9 @@ events are what the UI will listen to.
   list), sent from the snapshots of U2.
 - The introspection XML ships in `/usr/share/dbus-1/interfaces/`.
 
-*Owner decides, before this merges:* the final bus name. Signals are the
-first thing a client subscribes to, so this is the last cheap moment.
-`org.peerdup.Daemon1` implies owning peerdup.org;
-`io.github.theronconrey.Peerdup1` is what Flatpak wants. Recommended: the
-second, changed in a pull request of its own just before this one.
+*Decided (Dec 16, 2026):* the final bus name is
+`io.github.theronconrey.Peerdup1`, changed in a pull request of its own
+before the signals, which are the first thing a client subscribes to.
 
 ### U4. Pause and resume
 
@@ -484,18 +482,20 @@ extension is JS in gnome-shell's process — IPC is the only path).
   editing files.
 - Auto-spawn daemon if not running (via systemd user service, or direct
   fork).
-- Stable `org.peerdup.Daemon` interface contract — versioned, documented.
+- Stable `io.github.theronconrey.Peerdup1` interface contract — versioned,
+  documented.
 
 **Still to do (status: partial):**
 - Signals: `ShareStateChanged`, `Conflict`, `MemberChanged`. Phase 8
   needs them. (The `Status` method is done: "Current work", U2.)
 - Ship the introspection XML in `/usr/share/dbus-1/interfaces/`, as
   tamarack does.
-- Pick the final bus name before anyone depends on it. `org.peerdup`
-  implies owning peerdup.org; Flatpak and Flathub want names under the
-  app id, e.g. `io.github.theronconrey.Peerdup1`. Decide together with the
-  final package name (Phase F).
 - An API stability policy (what may change before and after 1.0).
+
+The bus name is final (decided Dec 16, 2026):
+`io.github.theronconrey.Peerdup1` at `/io/github/theronconrey/Peerdup1`.
+It was `org.peerdup.Daemon1`, which implied owning peerdup.org; Flatpak
+and Flathub want names under the app id.
 
 **Out of scope:**
 - Non-D-Bus IPC for non-Linux platforms (Phase 9).

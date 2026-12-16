@@ -21,7 +21,7 @@ Where this file and those disagree, those win; open an issue to fix this file.
 | Job | Use | Not |
 | --- | --- | --- |
 | Run the daemon | A systemd user unit, started by D-Bus activation or at login | Forking, PID files, autostart scripts |
-| CLI to daemon | D-Bus on the session bus (`org.peerdup.Daemon1`) | A private socket protocol or HTTP server |
+| CLI to daemon | D-Bus on the session bus (`io.github.theronconrey.Peerdup1`) | A private socket protocol or HTTP server |
 | Logging | stdout/stderr to the journal (`journalctl --user -u rust-peerdup`) | Log files, ad-hoc rotation |
 | Network reach | iroh: outbound QUIC, hole-punching, relay fallback; no inbound port | Fixed ports that need firewall rules, UPnP |
 | Per-user state | `$XDG_DATA_HOME/rust-peerdup` | Dotfiles in `$HOME`, anything system-wide |

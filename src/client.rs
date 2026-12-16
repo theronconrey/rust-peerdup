@@ -2,7 +2,7 @@
 //! Phase 7 CLI-side D-Bus client.
 //!
 //! Each CLI subcommand opens a session-bus `DaemonClient` and forwards
-//! arguments to the running daemon's `org.peerdup.Daemon1` interface.
+//! arguments to the running daemon's `io.github.theronconrey.Peerdup1` interface.
 //! Pretty-printing stays in `main.rs`; this module is just method-call
 //! plumbing and friendly error mapping for "daemon not registered" cases.
 //!
@@ -16,7 +16,7 @@ use crate::ipc::{BUS_NAME, OBJECT_PATH};
 use anyhow::{anyhow, Context, Result};
 use std::path::Path;
 
-/// Thin handle over a `zbus::Proxy` for `org.peerdup.Daemon1`. Each method
+/// Thin handle over a `zbus::Proxy` for `io.github.theronconrey.Peerdup1`. Each method
 /// awaits the proxy call and returns `anyhow::Result<T>` so the CLI can
 /// keep using `?` and `with_context`.
 pub struct DaemonClient {

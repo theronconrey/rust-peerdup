@@ -18,7 +18,8 @@ UNIT_DIR="$HOME/.config/systemd/user"
 DBUS_DIR="$HOME/.local/share/dbus-1/services"
 BIN_NAME="rust-peerdup"
 UNIT_NAME="rust-peerdup.service"
-DBUS_SERVICE_NAME="org.peerdup.Daemon1.service"
+DBUS_SERVICE_NAME="io.github.theronconrey.Peerdup1.service"
+OLD_DBUS_SERVICE_NAME="org.peerdup.Daemon1.service"
 
 info()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()    { printf '\033[1;32m  ok\033[0m %s\n' "$*"; }
@@ -40,10 +41,12 @@ if [ -f "$UNIT_DIR/$UNIT_NAME" ]; then
     ok "Removed $UNIT_DIR/$UNIT_NAME"
 fi
 
-if [ -f "$DBUS_DIR/$DBUS_SERVICE_NAME" ]; then
-    rm -f "$DBUS_DIR/$DBUS_SERVICE_NAME"
-    ok "Removed $DBUS_DIR/$DBUS_SERVICE_NAME"
-fi
+for f in "$DBUS_SERVICE_NAME" "$OLD_DBUS_SERVICE_NAME"; do
+    if [ -f "$DBUS_DIR/$f" ]; then
+        rm -f "$DBUS_DIR/$f"
+        ok "Removed $DBUS_DIR/$f"
+    fi
+done
 
 if [ -x "$BIN_DIR/$BIN_NAME" ] || [ -L "$BIN_DIR/$BIN_NAME" ]; then
     rm -f "$BIN_DIR/$BIN_NAME"

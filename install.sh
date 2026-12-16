@@ -21,7 +21,8 @@ UNIT_DIR="$HOME/.config/systemd/user"
 DBUS_DIR="$HOME/.local/share/dbus-1/services"
 BIN_NAME="rust-peerdup"
 UNIT_NAME="rust-peerdup.service"
-DBUS_SERVICE_NAME="org.peerdup.Daemon1.service"
+DBUS_SERVICE_NAME="io.github.theronconrey.Peerdup1.service"
+OLD_DBUS_SERVICE_NAME="org.peerdup.Daemon1.service"
 
 info()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()    { printf '\033[1;32m  ok\033[0m %s\n' "$*"; }
@@ -77,6 +78,11 @@ fi
 mkdir -p "$DBUS_DIR"
 install -m 0644 "$REPO_ROOT/dbus-1/$DBUS_SERVICE_NAME" "$DBUS_DIR/$DBUS_SERVICE_NAME"
 ok "Installed $DBUS_DIR/$DBUS_SERVICE_NAME"
+# The name the daemon had before Dec 2026: nothing answers to it now.
+if [ -f "$DBUS_DIR/$OLD_DBUS_SERVICE_NAME" ]; then
+    rm -f "$DBUS_DIR/$OLD_DBUS_SERVICE_NAME"
+    ok "Removed the old $DBUS_DIR/$OLD_DBUS_SERVICE_NAME"
+fi
 
 # ── PATH check ───────────────────────────────────────────────────────────────
 
@@ -110,14 +116,14 @@ Quick reference:
       $BIN_NAME share-members <share-id>
 
 The daemon now exposes its API on the user session bus as
-\`org.peerdup.Daemon1\`. With the activation file installed above, calling
+\`io.github.theronconrey.Peerdup1\`. With the activation file installed above, calling
 any CLI subcommand will auto-start the daemon if it isn't already running.
 
   Verify activation is registered:
-      busctl --user list | grep peerdup
+      busctl --user list | grep -i peerdup
 
   Inspect the API:
-      busctl --user introspect org.peerdup.Daemon1 /org/peerdup/Daemon1
+      busctl --user introspect io.github.theronconrey.Peerdup1 /io/github/theronconrey/Peerdup1
 
 You can still enable the systemd unit so the daemon starts on login:
       systemctl --user enable --now rust-peerdup
