@@ -179,8 +179,8 @@ derived from their Ed25519 identity; see `INTEGRATION_NOTES.md`
 "Phase 5d key distribution" for the tradeoff.
 
 ### CLI talks to daemon over D-Bus (Phase 7)
-The CLI dispatches to `org.peerdup.Daemon1` on the session bus at
-`/org/peerdup/Daemon1` by default. An activation `.service` file
+The CLI dispatches to `io.github.theronconrey.Peerdup1` on the session bus at
+`/io/github/theronconrey/Peerdup1` by default. An activation `.service` file
 installed at `~/.local/share/dbus-1/services/` lets the bus auto-start
 the daemon on first call. `--data-dir` has dual semantics: with `serve`
 it sets the daemon's data dir, with a client subcommand it opts out of

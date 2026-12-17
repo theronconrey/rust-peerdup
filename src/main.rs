@@ -64,7 +64,7 @@ struct Cli {
 enum Cmd {
     /// Run the daemon: bring up p2panda gossip and the blob store, run all
     /// configured shares concurrently until SIGINT/SIGTERM. Registers
-    /// `org.peerdup.Daemon1` on the session bus so the CLI can drive it live.
+    /// `io.github.theronconrey.Peerdup1` on the session bus so the CLI can drive it live.
     Serve {
         /// Ignored. File transfer no longer uses a BitTorrent port; kept so
         /// existing units and scripts that pass it keep working.

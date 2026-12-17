@@ -73,8 +73,8 @@ help2man --no-info --no-discard-stderr \
 install -Dpm 0644 rust-peerdup.1 %{buildroot}%{_mandir}/man1/rust-peerdup.1
 install -Dpm 0644 systemd/rust-peerdup.service \
     %{buildroot}%{_userunitdir}/rust-peerdup.service
-install -Dpm 0644 dbus-1/org.peerdup.Daemon1.service \
-    %{buildroot}%{_datadir}/dbus-1/services/org.peerdup.Daemon1.service
+install -Dpm 0644 dbus-1/io.github.theronconrey.Peerdup1.service \
+    %{buildroot}%{_datadir}/dbus-1/services/io.github.theronconrey.Peerdup1.service
 
 %check
 export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
@@ -95,7 +95,7 @@ export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
 %{_bindir}/rust-peerdup
 %{_mandir}/man1/rust-peerdup.1*
 %{_userunitdir}/rust-peerdup.service
-%{_datadir}/dbus-1/services/org.peerdup.Daemon1.service
+%{_datadir}/dbus-1/services/io.github.theronconrey.Peerdup1.service
 
 %changelog
 * Tue Nov 24 2026 Theron Conrey <theron@conrey.org> - 0.1.0-1

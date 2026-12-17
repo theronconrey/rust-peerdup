@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 //! Phase 7: D-Bus IPC surface.
 //!
-//! Exposes `org.peerdup.Daemon1` on the user session bus. Other processes
+//! Exposes `io.github.theronconrey.Peerdup1` on the user session bus. Other processes
 //! (CLI, GNOME extension, etc.) drive share lifecycle and inspection live,
 //! replacing the Phase 2 "edit files on disk and restart the daemon"
 //! pattern. Modeled on Fedora conventions: thin CLI, D-Bus activation,
 //! session bus.
 //!
-//! The interface name is `org.peerdup.Daemon1` and the object path is
-//! `/org/peerdup/Daemon1`. zbus exposes `snake_case` Rust method names
+//! The interface name is `io.github.theronconrey.Peerdup1` and the object path is
+//! `/io/github/theronconrey/Peerdup1`. zbus exposes `snake_case` Rust method names
 //! as `PascalCase` on the wire (matching `nmcli`/`firewall-cmd`).
 //!
 //! Auth gate: none. Session bus is already user-scoped, and this matches
@@ -26,8 +26,8 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 use zbus::interface;
 
-pub const BUS_NAME: &str = "org.peerdup.Daemon1";
-pub const OBJECT_PATH: &str = "/org/peerdup/Daemon1";
+pub const BUS_NAME: &str = "io.github.theronconrey.Peerdup1";
+pub const OBJECT_PATH: &str = "/io/github/theronconrey/Peerdup1";
 
 /// The D-Bus-exposed object. Holds an `Arc<DaemonRuntime>` so each method
 /// dispatch can look at shared state (the per-share command channels, the
@@ -51,7 +51,7 @@ fn fdo_err(e: anyhow::Error) -> zbus::fdo::Error {
 /// How long `Status` waits for one share's answer.
 const STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-#[interface(name = "org.peerdup.Daemon1")]
+#[interface(name = "io.github.theronconrey.Peerdup1")]
 impl Daemon1Iface {
     /// Return the daemon's identity public key as 64-char hex.
     async fn whoami(&self) -> zbus::fdo::Result<String> {
@@ -666,7 +666,7 @@ impl FromStr for ShareRole {
 }
 
 /// Build a session-bus connection, register `Daemon1Iface` at
-/// `/org/peerdup/Daemon1`, and request the bus name. Holds the connection
+/// `/io/github/theronconrey/Peerdup1`, and request the bus name. Holds the connection
 /// alive by returning it; the caller must keep it in scope for the
 /// daemon's lifetime.
 pub async fn register(rt: Arc<DaemonRuntime>) -> anyhow::Result<zbus::Connection> {

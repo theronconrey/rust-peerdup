@@ -7,7 +7,7 @@
 # data dir and (more importantly) for the activation .service file the
 # session bus reads. Then confirms:
 #
-#   1. Without any prior daemon, `org.peerdup.Daemon1` is NOT yet a name
+#   1. Without any prior daemon, `io.github.theronconrey.Peerdup1` is NOT yet a name
 #      the bus has seen.
 #   2. Calling `rust-peerdup whoami` succeeds, and after the call the bus
 #      has activated the daemon — its name appears on `busctl --user list`
@@ -34,7 +34,7 @@ SCRATCH="/tmp/peerdup-dbus-e2e-${RUN_ID}"
 DATA_DIR="${SCRATCH}/data"
 SHARE_DIR="${SCRATCH}/share"
 DBUS_DIR="${SCRATCH}/dbus-1/services"
-DBUS_NAME="org.peerdup.Daemon1"
+DBUS_NAME="io.github.theronconrey.Peerdup1"
 TOPIC="dbus-e2e-${RUN_ID}"
 
 BIN="${REPO_ROOT}/target/release/rust-peerdup"
@@ -117,7 +117,7 @@ export XDG_DATA_HOME="$SCRATCH"
 busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig >/dev/null 2>&1 \
     || true
 
-# Verify the bus does NOT yet have an active org.peerdup.Daemon1 owner.
+# Verify the bus does NOT yet have an active io.github.theronconrey.Peerdup1 owner.
 if busctl --user list 2>/dev/null | awk '{print $1}' | grep -qx "${DBUS_NAME}"; then
     fail "${DBUS_NAME} already owns a name on the session bus before our daemon ran"
 fi
@@ -144,7 +144,7 @@ ok "daemon process is alive"
 
 # ── 3. Introspection: the methods are present ────────────────────────────────
 
-INTROSPECT=$(busctl --user introspect "${DBUS_NAME}" /org/peerdup/Daemon1 2>&1) \
+INTROSPECT=$(busctl --user introspect "${DBUS_NAME}" /io/github/theronconrey/Peerdup1 2>&1) \
     || fail "introspect failed: $INTROSPECT"
 
 for method in Whoami Status ShareList ShareAdd ShareJoin ShareJoinAs ShareInvite ShareRevoke \

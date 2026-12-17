@@ -52,7 +52,7 @@ writing:
 | Members leave on their own (`share-leave`, an Owner rotates the key) | ✅ Done: `tests/e2e-leave.sh` |
 | Idle-member timeout (`--idle-timeout`, `share-set`, `share-prune`) | ⚠️ In review (PR #27): `tests/e2e-idle.sh` |
 | Write permission enforced on sync announces (readers, revoked members) | ✅ Done (signed announces) |
-| 7. D-Bus IPC surface | ⚠️ Partial: CLI talks to the daemon over `org.peerdup.Daemon1`; no signals yet |
+| 7. D-Bus IPC surface | ⚠️ Partial: CLI talks to the daemon over `io.github.theronconrey.Peerdup1`; no signals yet |
 | 6a. Transport: iroh-blobs over iroh | ✅ Done (spike checks open) |
 | 6. Only members can connect (replaces the BitTorrent admission gate) | ✅ Done: a revoked member's open connections are closed, and blobs are served per share |
 | 7.5. Sync across networks | ⚠️ In progress: works via relays; conflict copies and random share topics done |
@@ -235,16 +235,21 @@ what a member can and can't do with them, is in `SECURITY.md`.
 ## D-Bus IPC
 
 Since Phase 7, the daemon exposes its API on the user session bus as
-`org.peerdup.Daemon1` at `/org/peerdup/Daemon1`. Client CLI subcommands
+`io.github.theronconrey.Peerdup1` at `/io/github/theronconrey/Peerdup1`. Client CLI subcommands
 default to talking to the running daemon over D-Bus. With the activation
-file (`~/.local/share/dbus-1/services/org.peerdup.Daemon1.service`,
+file (`~/.local/share/dbus-1/services/io.github.theronconrey.Peerdup1.service`,
 installed by `install.sh`) the daemon auto-starts on first call — no
 manual `systemctl --user start` needed.
 
 ```bash
-busctl --user list | grep peerdup        # daemon registered?
-busctl --user introspect org.peerdup.Daemon1 /org/peerdup/Daemon1
+busctl --user list | grep -i peerdup     # daemon registered?
+busctl --user introspect io.github.theronconrey.Peerdup1 /io/github/theronconrey/Peerdup1
 ```
+
+The name was `org.peerdup.Daemon1` until December 2026. After updating
+from a build that used it, restart the daemon (`systemctl --user restart
+rust-peerdup`; the RPM does it for you) so that it takes the new name;
+`install.sh` removes the old activation file.
 
 The `--data-dir` flag has dual semantics in Phase 7:
 
@@ -280,7 +285,7 @@ src/
 │   ├── leave.rs      Leaving a share; the tombstone
 │   └── tests.rs      Unit tests for all of the above
 ├── wire.rs           Gossip wire format v4: versioned bincode envelope, chunking
-├── ipc.rs            org.peerdup.Daemon1 D-Bus interface (Phase 7)
+├── ipc.rs            io.github.theronconrey.Peerdup1 D-Bus interface (Phase 7)
 ├── client.rs         Thin DaemonClient wrapping zbus::Proxy (Phase 7)
 ├── transfer.rs       iroh-blobs store, encrypted manifests, fetch + verify
 ├── share.rs          ShareConfig, ShareRole, on-disk layout
@@ -296,7 +301,7 @@ src/
 └── lock.rs           Daemon exclusive-lock file
 
 systemd/rust-peerdup.service       systemd user unit installed by install.sh
-dbus-1/org.peerdup.Daemon1.service D-Bus session activation file
+dbus-1/io.github.theronconrey.Peerdup1.service D-Bus session activation file
 rust-peerdup.spec                  RPM spec (vendored crates; see CONTRIBUTING.md)
 packaging/vendor.sh                makes the RPM's source and vendor tarballs
 .packit.yaml                       Copr builds for PRs, main and releases
