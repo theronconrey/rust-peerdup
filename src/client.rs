@@ -119,6 +119,11 @@ impl DaemonClient {
             .map_err(map_call_err)
     }
 
+    pub async fn share_set_paused(&self, id: &str, paused: bool) -> Result<()> {
+        let method = if paused { "SharePause" } else { "ShareResume" };
+        self.proxy.call(method, &(id,)).await.map_err(map_call_err)
+    }
+
     pub async fn share_rotate_key(&self, id: &str) -> Result<u64> {
         self.proxy
             .call("ShareRotateKey", &(id,))

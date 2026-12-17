@@ -216,10 +216,10 @@ test scripts read the id from the second column.
 
 ### What a person is told about a share
 `rust-peerdup status` and D-Bus `Status` (`daemon/status.rs`). The state
-is one of `synced`, `syncing`, `waiting for a key`, or `problem` for a
-share that isn't running; the strings are part of the interface, so
-don't reword them (`paused` is added with pause and resume). `sync_state`
-decides the word from four facts and `ShareLoop::status` gathers them;
+is one of `synced`, `syncing`, `waiting for a key`, `paused`, or
+`problem` for a share that isn't running; the strings are part of the
+interface, so don't reword them. `sync_state`
+decides the word from five facts and `ShareLoop::status` gathers them;
 a new reason to show a state goes into `sync_state` with a test. The
 loop answers `ShareCommand::Status` itself, since only it holds those
 facts; `Status` gives a share three seconds and reports `problem: busy`
@@ -238,6 +238,21 @@ handler: that is what keeps one change from being told twice or not at
 all. Nobody may be listening (no session bus), so a send's result is
 ignored. A conflict copy is known by its name (`is_conflict_copy`, which
 a test ties to `conflict_copy_name`): change the name's format in both.
+
+### A paused share
+`share-pause` and `share-resume` (`pause.rs`, `ShareLoop::set_paused`).
+Paused means no file traffic either way (decided Dec 15, 2026): the
+share doesn't publish, doesn't announce its version, doesn't fetch, and
+its blobs are dropped from the gate (`Access::drop_blobs`) so nobody is
+served. The loop keeps running and still applies membership ops and key
+rotations. The flag is the marker file `shares/<id>/paused`, read at
+start: a share that starts paused takes its version from the record on
+disk and publishes nothing (`recorded_unpublished`). Resuming runs
+`reconcile_on_start`, exactly as a start does. If you add a path that
+publishes, announces a version, or starts a fetch, check `self.paused`
+there; the guards are in `on_settled`, `housekeeping`,
+`on_announce_tick` and `on_announce`. With `--data-dir` the two commands
+only write or remove the marker, for the daemon's next start.
 
 ## How to build, test, run
 

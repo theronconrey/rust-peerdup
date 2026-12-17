@@ -1724,20 +1724,25 @@ fn the_memo_of_refused_versions_is_bounded() {
 #[test]
 fn a_share_says_in_a_word_what_it_is_doing() {
     use SyncState::*;
-    // (fetching, publish waits, key ok, key gap)
-    assert_eq!(sync_state(false, false, true, false), Synced);
+    // (paused, fetching, publish waits, key ok, key gap)
+    assert_eq!(sync_state(false, false, false, true, false), Synced);
     // Files are moving: syncing, whatever else is true.
-    assert_eq!(sync_state(true, false, true, false), Syncing);
-    assert_eq!(sync_state(true, true, false, true), Syncing);
+    assert_eq!(sync_state(false, true, false, true, false), Syncing);
+    assert_eq!(sync_state(false, true, true, false, true), Syncing);
     // A local change is about to go out.
-    assert_eq!(sync_state(false, true, true, false), Syncing);
+    assert_eq!(sync_state(false, false, true, true, false), Syncing);
     // It can't: the key that follows a removal isn't here.
-    assert_eq!(sync_state(false, true, false, false), WaitingForKey);
+    assert_eq!(sync_state(false, false, true, false, false), WaitingForKey);
     // A member left and nobody has made the next key yet.
-    assert_eq!(sync_state(false, false, true, true), WaitingForKey);
+    assert_eq!(sync_state(false, false, false, true, true), WaitingForKey);
     // Behind on keys with nothing of our own to publish is not a wait.
-    assert_eq!(sync_state(false, false, false, false), Synced);
+    assert_eq!(sync_state(false, false, false, false, false), Synced);
 
+    // Paused: nothing else is happening, whatever was before.
+    assert_eq!(sync_state(true, false, false, true, false), Paused);
+    assert_eq!(sync_state(true, true, true, false, true), Paused);
+
+    assert_eq!(Paused.as_str(), "paused");
     assert_eq!(Synced.as_str(), "synced");
     assert_eq!(Syncing.as_str(), "syncing");
     assert_eq!(WaitingForKey.as_str(), "waiting for a key");

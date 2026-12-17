@@ -174,6 +174,22 @@ viabus status | grep -E "^photos " | grep -q " $(root a-x)\$" || { viabus status
 z_hears_a() { exists c-z x.txt || exists c-z y.txt || [ "$(count c "received remote announce" "$Z")" -gt 0 ]; }
 never "anything of A's shares reaches C's own photos share" z_hears_a
 
+info "A pauses photos: no files move either way until it resumes"
+viabus share-pause photos >/dev/null || fail "pausing photos over D-Bus failed"
+a_state() { viabus status | grep -Eq "^$1 +$2 "; }
+wait_for "A's status says photos is paused" a_state photos paused
+wait_for "watch says photos is paused" grep -Eq "^[0-9:]{8} photos: paused\$" "$SCRATCH/watch.out"
+a_state albums synced || fail "pausing photos changed albums"
+echo "from A while paused" > "$(root a-x)/paused-a.txt"
+echo "from B while A is paused" > "$(root b-x)/paused-b.txt"
+paused_moved() { exists b-x paused-a.txt || exists a-x paused-b.txt; }
+never "a paused share sends or fetches a file" paused_moved
+viabus share-resume photos >/dev/null || fail "resuming photos over D-Bus failed"
+wait_for "what A changed while paused reaches B" has b-x "from A while paused" paused-a.txt
+wait_for "what B changed meanwhile reaches A" has a-x "from B while A is paused" paused-b.txt
+wait_for "A's status says photos is synced again" a_status photos "1 of 1"
+ok "a paused share moved nothing; resumed, both sides have both files"
+
 info "A revokes B from Y while it runs (over D-Bus)"
 heard_y_before="$(count b "received remote announce" "$Y")"
 viabus share-revoke "$Y" "$pub_b" >/dev/null || fail "revoking B from Y over D-Bus failed"

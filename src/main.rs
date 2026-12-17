@@ -15,6 +15,7 @@ mod idle;
 mod ipc;
 mod lastseen;
 mod lock;
+mod pause;
 mod rotation;
 mod settings;
 mod share;
@@ -164,6 +165,21 @@ enum Cmd {
     /// share can't leave it. With --data-dir the daemon starts sending
     /// when it next starts.
     ShareLeave {
+        /// The share: its name, its id, or the start of its id.
+        #[arg(value_name = "SHARE")]
+        id: String,
+    },
+    /// Pause a share: it sends and fetches no files, and serves none,
+    /// until share-resume. It stays paused when the daemon restarts.
+    /// Membership changes and new keys still reach it.
+    SharePause {
+        /// The share: its name, its id, or the start of its id.
+        #[arg(value_name = "SHARE")]
+        id: String,
+    },
+    /// Resume a paused share: what is in its folder now is shared, and
+    /// what the others changed meanwhile is fetched.
+    ShareResume {
         /// The share: its name, its id, or the start of its id.
         #[arg(value_name = "SHARE")]
         id: String,
@@ -343,6 +359,14 @@ async fn main() -> Result<()> {
                 None => cmd_share_leave(id).await,
             }
         }
+        Cmd::SharePause { id: typed } => {
+            let id = share_id(&direct_dir, typed.clone()).await?;
+            cmd_share_set_paused(direct_dir, id, typed, true).await
+        }
+        Cmd::ShareResume { id: typed } => {
+            let id = share_id(&direct_dir, typed.clone()).await?;
+            cmd_share_set_paused(direct_dir, id, typed, false).await
+        }
         Cmd::ShareRotateKey { id } => {
             let id = share_id(&direct_dir, id).await?;
             match direct_dir {
@@ -487,7 +511,11 @@ fn cmd_status_direct(data_dir: PathBuf) -> Result<()> {
             .map_or(0, |s| s.timestamp.timestamp());
         lines.push(StatusLine {
             name: c.name,
-            state: "-".to_string(),
+            state: if pause::is_paused(&data_dir, &c.id) {
+                "paused".to_string()
+            } else {
+                "-".to_string()
+            },
             peers: "-".to_string(),
             changed: format_ago(now, changed_at),
             path: c.root_path.display().to_string(),
@@ -825,6 +853,31 @@ fn print_shares(rows: Vec<(String, String, String, String)>) {
             path
         );
     }
+}
+
+/// `share-pause` and `share-resume`. With `--data-dir` only the marker
+/// is written: the daemon acts on it when it next starts.
+async fn cmd_share_set_paused(
+    direct_dir: Option<PathBuf>,
+    id: String,
+    typed: String,
+    paused: bool,
+) -> Result<()> {
+    match direct_dir {
+        Some(dd) => pause::set(&dd, &id, paused)?,
+        None => {
+            client::DaemonClient::connect()
+                .await?
+                .share_set_paused(&id, paused)
+                .await?
+        }
+    }
+    if paused {
+        println!("Paused {typed}: no files are sent, fetched or served until share-resume.");
+    } else {
+        println!("Resumed {typed}.");
+    }
+    Ok(())
 }
 
 async fn cmd_share_rotate_key(id: String) -> Result<()> {

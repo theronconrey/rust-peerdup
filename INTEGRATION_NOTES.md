@@ -589,6 +589,21 @@ through the gate (`Access::connected`), the same test the idle timeout
 uses for "online"; a member reachable only through another member
 counts as not online.
 
+### Pause: what stops and what doesn't
+A paused share stops file traffic in both directions and nothing else.
+It stays on its gossip topics, applies membership ops and key
+rotations, sends presence, and counts for the idle timeout as online
+(it is). So pausing is not a way to be away: other members see the
+node, they just can't fetch from it, and they fetch from one another.
+A member whose only source for a version is a paused node waits until
+it resumes. Local edits made during a pause aren't noticed until
+resume, which reads the folder the way a start does; the share's clock
+moves once for all of them. A fetch that was running when the pause
+came is dropped and its staged files are removed; nothing half-applied
+is left. Pausing with `--data-dir` while a daemon is running changes
+nothing until that daemon restarts: only the daemon's own command
+(`SharePause` over D-Bus) reaches a running share.
+
 ### Signals: what is and isn't told
 `ShareStateChanged` is sent when the word changes and once when a share
 starts. Signals sent before the daemon is on the bus are lost, which is

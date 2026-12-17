@@ -147,8 +147,18 @@ mydemo               synced             1 of 1   5m ago     /home/you/Sync/mydem
 
 STATE is `synced`, `syncing`, `waiting for a key` (a member was removed
 and the key that follows isn't here yet; local changes go out when it
-is), or `problem:` with the reason. PEERS is how many of the share's
+is), `paused`, or `problem:` with the reason. PEERS is how many of the share's
 other members are connected to this machine now.
+
+`rust-peerdup share-pause mydemo` stops a share on this machine: it sends
+and fetches no files and serves none to the other members, and shows as
+`paused`. It stays paused when the daemon or the machine restarts, until
+`rust-peerdup share-resume mydemo`. Changes to who is in the share, and
+new keys, still reach a paused share, so a member removed elsewhere is
+removed here too. On resume, what you changed in the folder is shared
+and what the others changed is fetched; a file changed on both sides
+meanwhile ends up as the newer version plus a conflict copy, as after any
+time apart.
 
 `rust-peerdup watch` starts with the same states and then prints a line,
 with the time, whenever something changes:

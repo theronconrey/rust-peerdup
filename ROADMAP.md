@@ -153,7 +153,14 @@ events are what the UI will listen to.
 `io.github.theronconrey.Peerdup1`, changed in a pull request of its own
 before the signals, which are the first thing a client subscribes to.
 
-### U4. Pause and resume
+### U4. Pause and resume (done)
+
+One difference from what is written below: the flag is a marker file
+beside the share's config (`shares/<id>/paused`), not a field in it. The
+config is fixed for as long as a share runs, and this changes while it
+does. Resuming does what starting does: it looks at the folder again and
+publishes what is there, so edits made on both sides during a pause are
+merged the way edits made while a machine was off are.
 
 *A user gets:* `share-pause NAME` and `share-resume NAME`. A paused share
 neither sends nor fetches files, stays paused across restarts, and shows
