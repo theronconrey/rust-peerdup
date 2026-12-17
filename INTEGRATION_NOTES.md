@@ -589,6 +589,20 @@ through the gate (`Access::connected`), the same test the idle timeout
 uses for "online"; a member reachable only through another member
 counts as not online.
 
+### Signals: what is and isn't told
+`ShareStateChanged` is sent when the word changes and once when a share
+starts. Signals sent before the daemon is on the bus are lost, which is
+why `watch` reads `Status` first (after subscribing, so nothing falls
+between). A state that comes and goes within one pass of the loop is
+never seen; a fetch always spans at least one pass, so `syncing` is.
+`MemberChanged` is about membership, not about being online; who is
+online is in `Status`. `Conflict` is sent on every machine where a
+version containing a new conflict copy appears, the one that made the
+copy and the ones that receive it. A share that stops running sends
+nothing: `Status` shows it as `problem`. A listener more than
+`daemon::EVENTS_KEPT` events behind loses the oldest; the daemon logs a
+warning and carries on.
+
 ### Trust: members are trusted (decided Dec 8, 2026)
 Who the encryption and the membership log defend against: everyone who is
 not a member, and members after they are revoked or leave. Not members

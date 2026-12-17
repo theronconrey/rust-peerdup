@@ -15,7 +15,9 @@
 //! the pre-existing data-dir threat model.
 
 use crate::auth::{self, MemberId};
-use crate::daemon::{spawn_share_task, DaemonRuntime, ShareCommand, StatusRow, PROBLEM};
+use crate::daemon::{
+    spawn_share_task, DaemonRuntime, ShareCommand, ShareEvent, StatusRow, PROBLEM,
+};
 use crate::share::{self, ShareConfig, ShareRole};
 use crate::sharename;
 use crate::{identity, share_state};
@@ -25,6 +27,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use zbus::interface;
+use zbus::object_server::SignalEmitter;
 
 pub const BUS_NAME: &str = "io.github.theronconrey.Peerdup1";
 pub const OBJECT_PATH: &str = "/io/github/theronconrey/Peerdup1";
@@ -101,6 +104,37 @@ impl Daemon1Iface {
         out.sort();
         Ok(out)
     }
+
+    /// A share's state changed; `state` is one of `Status`' words. Also
+    /// sent when a share starts.
+    #[zbus(signal)]
+    async fn share_state_changed(
+        emitter: &SignalEmitter<'_>,
+        id: &str,
+        name: &str,
+        state: &str,
+    ) -> zbus::Result<()>;
+
+    /// `member` (its key in hex) joined the share (`joined`), or is no
+    /// longer in it.
+    #[zbus(signal)]
+    async fn member_changed(
+        emitter: &SignalEmitter<'_>,
+        id: &str,
+        name: &str,
+        member: &str,
+        joined: bool,
+    ) -> zbus::Result<()>;
+
+    /// A conflict copy appeared in the share, at `path` relative to its
+    /// folder: two sides changed the same file.
+    #[zbus(signal)]
+    async fn conflict(
+        emitter: &SignalEmitter<'_>,
+        id: &str,
+        name: &str,
+        path: &str,
+    ) -> zbus::Result<()>;
 
     /// What a person wants to know about each share this node is in
     /// (`StatusRow`): its state in a word (`synced`, `syncing`, `waiting
@@ -670,6 +704,7 @@ impl FromStr for ShareRole {
 /// alive by returning it; the caller must keep it in scope for the
 /// daemon's lifetime.
 pub async fn register(rt: Arc<DaemonRuntime>) -> anyhow::Result<zbus::Connection> {
+    let events = rt.events.subscribe();
     let iface = Daemon1Iface::new(rt);
     let conn = zbus::connection::Builder::session()
         .context("opening session bus connection")?
@@ -685,7 +720,51 @@ pub async fn register(rt: Arc<DaemonRuntime>) -> anyhow::Result<zbus::Connection
         object_path = OBJECT_PATH,
         "registered on session bus"
     );
+    tokio::spawn(send_signals(conn.clone(), events));
     Ok(conn)
+}
+
+/// Send what the share loops tell (`ShareEvent`) on as D-Bus signals,
+/// for as long as the daemon runs.
+async fn send_signals(
+    conn: zbus::Connection,
+    mut events: tokio::sync::broadcast::Receiver<ShareEvent>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    let emitter = match SignalEmitter::new(&conn, OBJECT_PATH) {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::warn!(error = %e, "no D-Bus signals will be sent");
+            return;
+        }
+    };
+    loop {
+        let event = match events.recv().await {
+            Ok(e) => e,
+            Err(RecvError::Lagged(missed)) => {
+                tracing::warn!(missed, "D-Bus signals fell behind; some were not sent");
+                continue;
+            }
+            Err(RecvError::Closed) => return,
+        };
+        let sent = match &event {
+            ShareEvent::State { id, name, state } => {
+                Daemon1Iface::share_state_changed(&emitter, id, name, state.as_str()).await
+            }
+            ShareEvent::Member {
+                id,
+                name,
+                member,
+                joined,
+            } => Daemon1Iface::member_changed(&emitter, id, name, member, *joined).await,
+            ShareEvent::Conflict { id, name, path } => {
+                Daemon1Iface::conflict(&emitter, id, name, path).await
+            }
+        };
+        if let Err(e) = sent {
+            tracing::debug!(error = %e, "could not send a D-Bus signal");
+        }
+    }
 }
 
 /// Quick auto-detect: is there a session bus we can plausibly use? Used by

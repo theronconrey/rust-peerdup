@@ -131,7 +131,15 @@ folder, state, members online, and when it last changed.
 *Owner decides:* the state names, since they become part of the
 interface. Recommended: the five above.
 
-### U3. `watch` and the D-Bus signals
+### U3. `watch` and the D-Bus signals (the signals and `watch`: done)
+
+Still to do, as a pull request of its own: ship the introspection XML,
+with a test that it matches what the daemon answers. What is built
+differs from the text below in two ways. A share's loop tells what
+changed at the end of every pass (`ShareLoop::tell`), so the "snapshot"
+is only what it last told. And a conflict copy is recognized by its name
+when a version containing it appears, on whichever machine that is,
+which reports the copies other members made as well as ours.
 
 *A user gets:* `peerdup watch`, which prints a line when a share's state
 changes, a member joins or goes, or a conflict copy is made. The same
@@ -486,8 +494,8 @@ extension is JS in gnome-shell's process — IPC is the only path).
   documented.
 
 **Still to do (status: partial):**
-- Signals: `ShareStateChanged`, `Conflict`, `MemberChanged`. Phase 8
-  needs them. (The `Status` method is done: "Current work", U2.)
+- (Done: the signals `ShareStateChanged`, `Conflict`, `MemberChanged`
+  and the `Status` method. "Current work", U2 and U3.)
 - Ship the introspection XML in `/usr/share/dbus-1/interfaces/`, as
   tamarack does.
 - An API stability policy (what may change before and after 1.0).

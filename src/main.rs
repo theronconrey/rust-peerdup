@@ -249,6 +249,9 @@ enum Cmd {
     /// Show each share's state, how many of its other members are online,
     /// and when its files last changed.
     Status,
+    /// Print a line whenever a share's state changes, a member joins or
+    /// is removed, or a conflict copy appears. Runs until interrupted.
+    Watch,
 }
 
 #[tokio::main]
@@ -405,6 +408,12 @@ async fn main() -> Result<()> {
             Some(dd) => cmd_status_direct(dd),
             None => cmd_status().await,
         },
+        Cmd::Watch => match direct_dir {
+            Some(_) => Err(anyhow!(
+                "watch listens to a running daemon; it can't be used with --data-dir"
+            )),
+            None => cmd_watch().await,
+        },
     }
 }
 
@@ -427,6 +436,37 @@ async fn cmd_status() -> Result<()> {
         });
     }
     print_status(lines);
+    Ok(())
+}
+
+/// Where each share stands now, then a line for every signal the daemon
+/// sends, each with the local time.
+async fn cmd_watch() -> Result<()> {
+    use futures_util::StreamExt;
+    let stamp = || chrono::Local::now().format("%H:%M:%S");
+    let client = client::DaemonClient::connect().await?;
+    // Listen first, so nothing that happens while the status is read is
+    // missed.
+    let signals = client.signals().await?;
+    tokio::pin!(signals);
+    for (id, name, _path, state, why, _others, _online, _changed_at) in client.status().await? {
+        let state = if why.is_empty() {
+            state
+        } else {
+            format!("{state}: {why}")
+        };
+        let share = if name.is_empty() { id } else { name };
+        println!(
+            "{} {}",
+            stamp(),
+            client::watch_line(&client::Signal::State { share, state })
+        );
+    }
+    while let Some(msg) = signals.next().await {
+        if let Some(signal) = client::signal_of(&msg) {
+            println!("{} {}", stamp(), client::watch_line(&signal));
+        }
+    }
     Ok(())
 }
 
