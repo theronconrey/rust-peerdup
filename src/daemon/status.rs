@@ -6,8 +6,7 @@
 use super::*;
 
 /// The state of a running share, as shown to a person. The strings are
-/// part of the D-Bus interface (decided Dec 15, 2026); `paused` joins them
-/// with pause and resume.
+/// part of the D-Bus interface (decided Dec 15, 2026).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncState {
     /// Nothing is being fetched and nothing waits to be published.
@@ -18,6 +17,9 @@ pub enum SyncState {
     /// A member was removed and the key that follows hasn't arrived (or
     /// been made) yet: local changes wait for it.
     WaitingForKey,
+    /// Paused by its owner on this machine (`pause.rs`): no files are
+    /// sent, fetched or served until it is resumed.
+    Paused,
 }
 
 impl SyncState {
@@ -26,6 +28,7 @@ impl SyncState {
             SyncState::Synced => "synced",
             SyncState::Syncing => "syncing",
             SyncState::WaitingForKey => "waiting for a key",
+            SyncState::Paused => "paused",
         }
     }
 }
@@ -51,17 +54,21 @@ pub struct ShareStatus {
 /// the files last changed (Unix seconds; 0: never).
 pub type StatusRow = (String, String, String, String, String, u32, u32, i64);
 
-/// A running share's state in a word. Fetching shows as syncing whatever
-/// else is true, since files are moving. Otherwise a share whose local
-/// changes can't be published for want of a key says so; one that is only
-/// about to publish is syncing.
+/// A running share's state in a word. Paused comes first: nothing else
+/// is happening then. Fetching shows as syncing whatever else is true,
+/// since files are moving. Otherwise a share whose local changes can't be
+/// published for want of a key says so; one that is only about to publish
+/// is syncing.
 pub(super) fn sync_state(
+    paused: bool,
     fetching: bool,
     publish_waits: bool,
     key_ok: bool,
     key_gap: bool,
 ) -> SyncState {
-    if fetching {
+    if paused {
+        SyncState::Paused
+    } else if fetching {
         SyncState::Syncing
     } else if key_gap || (publish_waits && !key_ok) {
         SyncState::WaitingForKey

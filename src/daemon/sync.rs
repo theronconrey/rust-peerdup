@@ -115,6 +115,10 @@ struct ShareLoop {
     // Watchers (`status.rs`): where events go, and what was already told.
     events: Events,
     told: Told,
+
+    /// Paused (`pause.rs`): nothing is published, announced, fetched or
+    /// served. Membership and keys carry on.
+    paused: bool,
 }
 
 /// A share's members, in the order of their keys.
@@ -290,7 +294,13 @@ pub(super) async fn sync_loop(
     // The required epoch (`epochs`) is recomputed from the auth state and
     // the floor wherever it's used; both only change on this loop.
     let epoch_floor = crypto::load_epoch_floor(data_dir, &config.id);
-    let mut state = {
+    // A share paused before the daemon stopped starts paused: nothing is
+    // published, so nothing is served (`pause.rs`).
+    let paused = crate::pause::is_paused(data_dir, &config.id);
+    let mut state = if paused {
+        tracing::info!(share_id = %config.id, "this share is paused; no files are sent, fetched or served until it is resumed");
+        recorded_unpublished(&ctx)?
+    } else {
         let k = key.read().await;
         reconcile_on_start(
             &ctx,
@@ -322,7 +332,7 @@ pub(super) async fn sync_loop(
             }
         }
     }
-    if let Some(s) = &state {
+    if let Some(s) = state.as_ref().filter(|_| !paused) {
         publish_sync_announce(
             &content.handle,
             s,
@@ -401,6 +411,7 @@ pub(super) async fn sync_loop(
         refused_under: required,
         events,
         told,
+        paused,
     };
 
     loop {
@@ -560,7 +571,8 @@ impl ShareLoop {
             epochs::needs_republish(s.epoch, have, self.required)
                 && announce::may_publish(&self.auth_state, self.ctx.group_id, &self.ctx.identity)
         });
-        if epochs::may_encrypt(have, self.required)
+        if !self.paused
+            && epochs::may_encrypt(have, self.required)
             && (self.held_back || (stale && have > self.republished_at))
         {
             self.held_back = false;
@@ -598,6 +610,7 @@ impl ShareLoop {
     async fn sync_state_now(&mut self) -> SyncState {
         let have = self.ctx.key.read().await.current_epoch();
         sync_state(
+            self.paused,
             self.fetch.is_some(),
             self.held_back,
             epochs::may_encrypt(have, self.required),
@@ -655,6 +668,10 @@ impl ShareLoop {
     /// The share root changed and has been quiet since: publish a new
     /// version if there is one.
     async fn on_settled(&mut self) {
+        if self.paused {
+            // Resuming looks at the folder again (`set_paused`).
+            return;
+        }
         tracing::debug!(share_id = %self.ctx.config.id, "filesystem changed; checking for a new version");
         let outcome = {
             let k = self.ctx.key.read().await;
@@ -697,7 +714,8 @@ impl ShareLoop {
     /// Every `ANNOUNCE_INTERVAL`: say again what we have and who is in, and
     /// note who is online.
     async fn on_announce_tick(&mut self) {
-        if let Some(s) = &self.state {
+        // A paused share doesn't say what it has: nobody is to fetch it.
+        if let Some(s) = self.state.as_ref().filter(|_| !self.paused) {
             publish_sync_announce(
                 &self.content.handle,
                 s,
@@ -916,6 +934,75 @@ impl ShareLoop {
         }
     }
 
+    /// Pause or resume the share (`pause.rs`). Pausing stops the fetch
+    /// that is running, forgets the one that waited, and stops serving
+    /// this share's blobs; the loop keeps taking in membership changes
+    /// and key rotations. Resuming does what starting does: it looks at
+    /// the folder again (files may have changed meanwhile), publishes what
+    /// is there, which makes it fetchable again, and announces it. What
+    /// others changed meanwhile arrives with their next announce.
+    async fn set_paused(&mut self, paused: bool) -> Result<()> {
+        if paused == self.paused {
+            return Ok(());
+        }
+        crate::pause::set(&self.ctx.data_dir, &self.ctx.config.id, paused)?;
+        self.paused = paused;
+        if paused {
+            self.fetch = None;
+            self.waiting = None;
+            self.access.drop_blobs(&self.ctx.config.id);
+            tracing::info!(share_id = %self.ctx.config.id, "paused: no files are sent, fetched or served until it is resumed");
+            return Ok(());
+        }
+        tracing::info!(share_id = %self.ctx.config.id, "resumed");
+        let reconciled = {
+            let k = self.ctx.key.read().await;
+            reconcile_on_start(
+                &self.ctx,
+                &self.transfer,
+                &self.root,
+                &k,
+                self.required,
+                &mut self.cache,
+            )
+            .await
+        };
+        match reconciled {
+            Ok(state) => self.state = state,
+            Err(e) => {
+                // Resumed all the same; the next change in the folder, or
+                // the next key, publishes.
+                tracing::warn!(error = ?e, share_id = %self.ctx.config.id,
+                    "resumed, but could not publish what is in the folder yet");
+            }
+        }
+        if let Some(s) = self.state.as_mut() {
+            let clock_gen = clockgen::generation_of(self.clock_reset.as_ref());
+            if enter_generation(s, clock_gen, &self.ctx.peer_id_hex) {
+                if let Err(e) = persist(&self.ctx.data_dir, &self.ctx.config.id, s) {
+                    tracing::warn!(error = ?e, "could not persist state");
+                }
+            }
+        }
+        // As at start: what couldn't be published waits for its key.
+        self.held_back = self.state.is_none();
+        self.republished_at = self.state.as_ref().map_or(0, |s| s.epoch);
+        if let Some(s) = &self.state {
+            publish_sync_announce(
+                &self.content.handle,
+                s,
+                &self.ctx.identity,
+                self.ctx.group_id,
+                &self.auth_state,
+                self.required,
+            )
+            .await;
+        }
+        // Catch a change that lands while this ran.
+        let _ = self.watch_tx.send(());
+        Ok(())
+    }
+
     /// What a person is told about this share now (`status.rs`).
     async fn status(&mut self) -> ShareStatus {
         let members = sorted_members(&self.auth_state, self.ctx.group_id);
@@ -935,6 +1022,10 @@ impl ShareLoop {
         let cmd = match cmd {
             ShareCommand::Status { reply } => {
                 let _ = reply.send(Ok(self.status().await));
+                return AfterCommand::Continue;
+            }
+            ShareCommand::SetPaused { paused, reply } => {
+                let _ = reply.send(self.set_paused(paused).await);
                 return AfterCommand::Continue;
             }
             other => other,
@@ -1273,6 +1364,11 @@ impl ShareLoop {
             self.idle_state
                 .seen
                 .observe(signer, ann.timestamp.timestamp(), now);
+        }
+        if self.paused {
+            // Not fetched and not merged: when the share resumes, the
+            // member's next announce is handled as any other.
+            return;
         }
         let Announce {
             manifest,

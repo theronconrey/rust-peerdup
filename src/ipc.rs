@@ -357,6 +357,19 @@ impl Daemon1Iface {
         Ok(peers)
     }
 
+    /// Pause a share: until `ShareResume` it sends and fetches no files
+    /// and serves none, across restarts of the daemon. Membership changes
+    /// and key rotations still reach it. Pausing a paused share succeeds.
+    async fn share_pause(&self, id: &str) -> zbus::fdo::Result<()> {
+        self.set_paused(id, true).await
+    }
+
+    /// Resume a paused share: what is in its folder now is published,
+    /// and what the others changed meanwhile is fetched.
+    async fn share_resume(&self, id: &str) -> zbus::fdo::Result<()> {
+        self.set_paused(id, false).await
+    }
+
     /// Append a fresh epoch key to the keyring. Returns the new epoch.
     async fn share_rotate_key(&self, id: &str) -> zbus::fdo::Result<u64> {
         let tx = self.share_sender(id).await?;
@@ -641,6 +654,22 @@ impl Daemon1Iface {
 
     /// Look up the per-share command sender. Returns a `not found` fdo
     /// error if the share isn't currently running.
+    /// `SharePause` and `ShareResume`.
+    async fn set_paused(&self, id: &str, paused: bool) -> zbus::fdo::Result<()> {
+        let tx = self.share_sender(id).await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(ShareCommand::SetPaused {
+            paused,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| zbus::fdo::Error::Failed("share task no longer running".to_string()))?;
+        reply_rx
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("share task dropped reply".to_string()))?
+            .map_err(fdo_err)
+    }
+
     /// A running share's status from its loop, or why there is none.
     async fn share_status(&self, id: &str) -> Result<crate::daemon::ShareStatus, String> {
         let tx = self

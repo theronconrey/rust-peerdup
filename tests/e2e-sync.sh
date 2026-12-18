@@ -248,6 +248,23 @@ wait_for "trees agree after the reset" same_tree
     || fail "the reset made conflict copies of files that were the same"
 ok "no conflict copies from the reset"
 
+info "A share paused while its daemon is stopped starts paused"
+kill -TERM "$PID_B"; wait "$PID_B" 2>/dev/null || true; PID_B=""
+"$BIN" --data-dir "$DATA_B" share-pause "$NAME" >/dev/null
+"$BIN" --data-dir "$DATA_B" status 2>/dev/null | grep -Eq "^$NAME +paused " \
+    || fail "status --data-dir doesn't show the share as paused"
+"$BIN" --data-dir "$DATA_B" serve --no-dbus >>"$LOG_B" 2>&1 & PID_B=$!
+wait_for "B says the share is paused" grep -q "this share is paused" "$LOG_B"
+echo "while B is paused" > "$ROOT_A/during-pause.txt"
+sleep 15   # more than one announce round
+[ ! -e "$ROOT_B/during-pause.txt" ] || fail "a paused share fetched a file"
+kill -TERM "$PID_B"; wait "$PID_B" 2>/dev/null || true; PID_B=""
+"$BIN" --data-dir "$DATA_B" share-resume "$NAME" >/dev/null
+"$BIN" --data-dir "$DATA_B" serve --no-dbus >>"$LOG_B" 2>&1 & PID_B=$!
+wait_for "the file arrives once B is resumed" grep -qx "while B is paused" "$ROOT_B/during-pause.txt"
+wait_for "trees agree after the pause" same_tree
+ok "paused across a restart: nothing fetched; resumed: caught up"
+
 for p in $PID_A $PID_B; do
     kill -0 "$p" 2>/dev/null || fail "a daemon exited early"
 done

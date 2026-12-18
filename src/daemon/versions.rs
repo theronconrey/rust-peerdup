@@ -74,6 +74,28 @@ pub(super) fn persist(data_dir: &Path, share_id: &str, s: &ShareState) -> Result
 /// key hasn't arrived), nothing is encrypted: the persisted version comes
 /// back unpublished (`epoch` 0) and the share loop publishes it, and any
 /// out-of-band edit, once the key is here (`epochs::needs_republish`).
+/// The version this node last had, as recorded on disk, with nothing
+/// published for it: no manifest in the blob store and no key epoch. What
+/// a share has while it can't publish (its key hasn't arrived) or mustn't
+/// (it is paused); `reconcile_on_start` makes it whole.
+fn unpublished(p: PersistedState) -> ShareState {
+    ShareState {
+        version_hash: p.version_hash,
+        manifest_hash: String::new(),
+        epoch: 0,
+        clock: p.clock,
+        timestamp: p.timestamp,
+        manifest: from_hex_map(&p.files),
+        base: from_hex_map(&p.base),
+    }
+}
+
+/// What a share that starts paused knows of its version: what is on
+/// record, published nowhere and served to nobody.
+pub(super) fn recorded_unpublished(ctx: &ShareCtx) -> Result<Option<ShareState>> {
+    Ok(share_state::load(&ctx.data_dir, &ctx.config.id)?.map(unpublished))
+}
+
 pub(super) async fn reconcile_on_start(
     ctx: &ShareCtx,
     transfer: &Transfer,
@@ -107,15 +129,7 @@ pub(super) async fn reconcile_on_start(
             "this share had a revocation and its rotated key hasn't arrived; \
              nothing is published until it does"
         );
-        return Ok(persisted.map(|p| ShareState {
-            version_hash: p.version_hash,
-            manifest_hash: String::new(),
-            epoch: 0,
-            clock: p.clock,
-            timestamp: p.timestamp,
-            manifest: from_hex_map(&p.files),
-            base: from_hex_map(&p.base),
-        }));
+        return Ok(persisted.map(unpublished));
     }
 
     let (disk_vh, manifest, files) = snapshot_content(root)?;

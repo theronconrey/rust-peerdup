@@ -34,6 +34,12 @@ pub enum ShareCommand {
     Status {
         reply: oneshot::Sender<Result<ShareStatus>>,
     },
+    /// Pause or resume the share. Answered by the share loop itself
+    /// (`ShareLoop::set_paused`).
+    SetPaused {
+        paused: bool,
+        reply: oneshot::Sender<Result<()>>,
+    },
     /// Set the share's idle timeout (`None`: off). Owners only.
     SetIdleTimeout {
         secs: Option<u64>,
@@ -207,6 +213,11 @@ pub(super) async fn handle_share_command(
             let _ = reply.send(Err(anyhow!("status is answered by the share loop")));
             AfterCommand::Continue
         }
+        ShareCommand::SetPaused { reply, .. } => {
+            // As `Status`.
+            let _ = reply.send(Err(anyhow!("pausing is done by the share loop")));
+            AfterCommand::Continue
+        }
         ShareCommand::Leave { reply } => {
             let notices = access.removal_notices();
             let result = leave_share(data_dir, config, identity, auth_state).map(|_| ());
@@ -254,6 +265,9 @@ pub(super) fn reply_while_leaving(cmd: ShareCommand, share_id: &str) -> bool {
             let _ = reply.send(Err(leaving()));
         }
         ShareCommand::Status { reply } => {
+            let _ = reply.send(Err(leaving()));
+        }
+        ShareCommand::SetPaused { reply, .. } => {
             let _ = reply.send(Err(leaving()));
         }
         ShareCommand::Leave { reply } => {
