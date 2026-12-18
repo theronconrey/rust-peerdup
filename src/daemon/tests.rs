@@ -916,7 +916,7 @@ async fn revoking_yourself_points_to_share_leave() {
     .await
     .unwrap_err()
     .to_string();
-    assert!(err.contains("share-leave"), "{err}");
+    assert!(err.contains("use leave"), "{err}");
     assert!(auth_state.is_member(group, me_of(&identity)));
 }
 

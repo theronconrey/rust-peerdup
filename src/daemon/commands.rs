@@ -356,7 +356,7 @@ pub(super) async fn handle_revoke(
     }
     auth_state.require_owner(group_id, identity)?;
     if target == MemberId(*identity.verifying_key().as_bytes()) {
-        return Err(anyhow!("to remove this node from a share, use share-leave"));
+        return Err(anyhow!("to remove this node from a share, use leave"));
     }
     if !auth_state.is_member(group_id, target) {
         return Err(anyhow!(

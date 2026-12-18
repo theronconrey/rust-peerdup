@@ -226,23 +226,27 @@ A command takes a share as its name, its id, or the start of its id;
 `main.rs`), for the D-Bus and `--data-dir` paths alike. Everything past
 that point, the D-Bus interface included, takes ids only. A new command
 that takes a share resolves it the same way. A name is unique on one
-machine for new shares (`sharename::refuse_taken` in `share-add` and
-`share-join`, both paths) and means nothing between machines: never
+machine for new shares (`sharename::refuse_taken` in `add` and
+`join`, both paths) and means nothing between machines: never
 derive anything from it. `share-list` prints NAME, ID, ROLE, PATH; the
 test scripts read the id from the second column.
 
 ### The quick start is tested
-`share-add NAME FOLDER`, `share-invite NAME KEY` and `share-join FOLDER`
-(ticket on standard input) are the README's quick start, and
-`tests/e2e-sync.sh` runs exactly those and checks that the README still
-shows them. Change the three together. The older spellings
-(`--name`/`--path`, `share-join TICKET --path FOLDER`) are hidden from
-`--help` but must keep working; the other test scripts use them, which
-is what covers that. `share-join` tells its one argument apart by
-whether `--path` is there (`join_args`), and refuses a ticket given as
-the folder. The short command names (`add`, `invite`, `join`, `pause`,
-`resume`, `leave`) are decided and are U6.1's to add, all six in one
-pull request (ROADMAP.md, U6): don't add them piecemeal.
+`add NAME FOLDER`, `invite NAME KEY` and `join FOLDER` (ticket on
+standard input) are the README's quick start, and `tests/e2e-sync.sh`
+runs exactly those and checks that the README still shows them. Change
+the three together. The older spellings (`--name`/`--path`,
+`join TICKET --path FOLDER`) are hidden from `--help` but must keep
+working; the other test scripts use them, which is what covers that.
+`join` tells its one argument apart by whether `--path` is there
+(`join_args`), and refuses a ticket given as the folder.
+
+Six commands have a short name, the word the UI uses for the same thing
+(ROADMAP.md, U6): `add`, `invite`, `join`, `pause`, `resume`, `leave`.
+Each was `share-add` and so on, and that name still works as a hidden
+alias; the other test scripts use it, and a unit test holds the two
+together. The remaining commands keep their `share-` names until the
+owner decides otherwise: don't shorten more of them piecemeal.
 
 ### What a person is told about a share
 `rust-peerdup status` and D-Bus `Status` (`daemon/status.rs`). The state
@@ -270,7 +274,7 @@ ignored. A conflict copy is known by its name (`is_conflict_copy`, which
 a test ties to `conflict_copy_name`): change the name's format in both.
 
 ### A paused share
-`share-pause` and `share-resume` (`pause.rs`, `ShareLoop::set_paused`).
+`pause` and `resume` (`pause.rs`, `ShareLoop::set_paused`).
 Paused means no file traffic either way (decided Dec 15, 2026): the
 share doesn't publish, doesn't announce its version, doesn't fetch, and
 its blobs are dropped from the gate (`Access::drop_blobs`) so nobody is
@@ -312,11 +316,11 @@ rm -rf $PEER_A $PEER_B $ROOT_A $ROOT_B
 mkdir -p $ROOT_A
 echo "hello" > $ROOT_A/test.txt
 
-./target/debug/rust-peerdup --data-dir $PEER_A share-add demo $ROOT_A
+./target/debug/rust-peerdup --data-dir $PEER_A add demo $ROOT_A
 
 ./target/debug/rust-peerdup --data-dir $PEER_A \
-    share-invite demo "$(./target/debug/rust-peerdup --data-dir $PEER_B whoami)" \
-    | ./target/debug/rust-peerdup --data-dir $PEER_B share-join $ROOT_B
+    invite demo "$(./target/debug/rust-peerdup --data-dir $PEER_B whoami)" \
+    | ./target/debug/rust-peerdup --data-dir $PEER_B join $ROOT_B
 
 # Run each in a separate terminal (or via & + wait):
 ./target/debug/rust-peerdup --data-dir $PEER_A serve --no-dbus &

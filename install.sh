@@ -104,13 +104,13 @@ Quick reference:
       $BIN_NAME whoami
 
   Create a share (you become its Owner):
-      $BIN_NAME share-add --name <name> --path <folder> --role sync
+      $BIN_NAME add --name <name> --path <folder> --role sync
 
   Invite another peer (they ran 'whoami' and sent you their pubkey):
-      $BIN_NAME share-invite <share-id> <invitee-pubkey> --auth-role writer
+      $BIN_NAME invite <share-id> <invitee-pubkey> --auth-role writer
 
   Join a share from a ticket:
-      $BIN_NAME share-join <ticket> --path <local-folder>
+      $BIN_NAME join <ticket> --path <local-folder>
 
   Inspect membership:
       $BIN_NAME share-members <share-id>

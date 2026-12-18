@@ -18,7 +18,7 @@ pub struct Known {
 /// What `refuse_taken` tells the person to do, for each way a share
 /// arrives.
 pub const ADD_ANOTHER: &str = "give the new share another name";
-pub const JOIN_ANOTHER: &str = "join it under another name with share-join --name";
+pub const JOIN_ANOTHER: &str = "join it under another name with join --name";
 
 /// The shares in `configs`, as far as finding one goes.
 pub fn of_configs(configs: &[crate::share::ShareConfig]) -> Vec<Known> {

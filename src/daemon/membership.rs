@@ -178,7 +178,7 @@ pub fn remove_members(
     }
     for t in &targets {
         if *t == me {
-            return Err(anyhow!("to remove this node from a share, use share-leave"));
+            return Err(anyhow!("to remove this node from a share, use leave"));
         }
         if !auth_state.is_member(group_id, *t) {
             return Err(anyhow!(
