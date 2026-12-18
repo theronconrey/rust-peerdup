@@ -52,6 +52,10 @@ The plan is ROADMAP.md, "Current work: what a user sees": six stages
 (U1 to U6), one at a time, each with the owner's decisions listed first
 and the same gates. Read the stage you are on and its gates before
 starting; don't start the next stage until the one before is merged.
+U1 to U5 are merged. U6, the UI, goes in five pieces (U6.1 to U6.5)
+under the same rule, with one more gate: the owner runs and looks at a
+piece that changes what is seen before it is merged. You can't see a
+window; don't call one right.
 
 ## Where to read first
 
@@ -236,8 +240,9 @@ shows them. Change the three together. The older spellings
 `--help` but must keep working; the other test scripts use them, which
 is what covers that. `share-join` tells its one argument apart by
 whether `--path` is there (`join_args`), and refuses a ticket given as
-the folder. Short command names (`add`, `join`) are wanted but wait for
-the UI's vocabulary (ROADMAP.md, U5 and U6): don't add them piecemeal.
+the folder. The short command names (`add`, `invite`, `join`, `pause`,
+`resume`, `leave`) are decided and are U6.1's to add, all six in one
+pull request (ROADMAP.md, U6): don't add them piecemeal.
 
 ### What a person is told about a share
 `rust-peerdup status` and D-Bus `Status` (`daemon/status.rs`). The state

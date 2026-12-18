@@ -198,10 +198,86 @@ harder to add.
 
 ### U6. The UI (Phase 8)
 
-Not planned here. It needs its own decisions (toolkit and language from
-what Fedora packages, the app id, what the first version leaves out, the
-short command names U5 left out) and
-is planned when U1 to U5 are merged, against the interface they leave.
+Planned Dec 17, 2026, against the interface U1 to U5 left. It goes in
+five pieces, one pull request each, in this order, with the gates above
+and one more: **a piece that changes what is seen is run and looked at by
+the owner before it is merged.** CI can show that the app builds, starts
+without a display server of its own and makes the right D-Bus calls; it
+can't show that a window looks right, and the agent can't see one.
+
+*Decided (Dec 17, 2026):*
+
+1. **Toolkit and language:** GTK4 + libadwaita, in Rust (gtk4-rs), as
+   Phase 8 says. It is an ordinary window, so it works on any desktop.
+   No GNOME Shell extension in U6.
+2. **Where it lives:** this repository, as a second crate (`ui/`, a
+   workspace member) with its own binary, in its own RPM subpackage, so
+   that installing the daemon doesn't install GTK. The daemon's crate
+   doesn't depend on it, nor it on the daemon's: it is a D-Bus client of
+   `io.github.theronconrey.Peerdup1` and uses nothing else.
+3. **App id:** `io.github.theronconrey.Peerdup`.
+4. **The first version does:** list the shares with their state, live;
+   show conflict copies; pause and resume; add a folder, invite, join.
+5. **The first version leaves out:** member management and revoke, key
+   rotation, settings, a tray or status icon, notifications, running in
+   the background. The CLI keeps those. Of Phase 8's list that also
+   leaves the portals, gettext and user help for after U6; every string
+   a person reads goes through one function from the start, so that
+   gettext is a change in one place.
+6. **Short command names:** `add`, `invite`, `join`, `pause`, `resume`,
+   `leave`, the words on the UI's buttons. The `share-` names keep
+   working, hidden from `--help`, as the older spellings of U5 do.
+
+The pieces:
+
+**U6.1. Short command names.** No UI yet; it settles the words first.
+
+- The six names above, for the commands `share-add`, `share-invite`,
+  `share-join`, `share-pause`, `share-resume` and `share-leave`.
+- README's quick start, `tests/e2e-sync.sh` and the check that ties
+  them change together (CLAUDE.md, "The quick start is tested"). The
+  other test scripts keep the `share-` names, which is what covers
+  those.
+
+**U6.2. An app that builds, packages and starts.**
+
+*A user gets:* "Peerdup" in the applications list, opening a window
+that says whether the daemon answers.
+
+- The `ui/` crate, its `.desktop` file, AppStream metainfo and icon,
+  and the RPM subpackage. CI runs `desktop-file-validate` and
+  `appstreamcli validate`, and starts the app without a display.
+- `Cargo.lock` grows: `License:` and `BuildRequires:` are updated and
+  the pull request says what C libraries came in (CONTRIBUTING.md,
+  section 3). GTK and libadwaita are linked from the system.
+- This is the piece that finds out whether gtk4-rs builds with
+  Fedora's rustc and vendors cleanly. If it doesn't, that is a stop
+  (gate 7), with what was found.
+
+**U6.3. The shares, live.**
+
+*A user gets:* every share with its name, folder and state, changing
+as the daemon's signals arrive, and a plain message when the daemon
+isn't running.
+
+- `Status` once at start; `ShareStateChanged`, `MemberChanged` and
+  `Conflict` after that. What a row shows is decided by a plain
+  function of a status row, with unit tests.
+
+**U6.4. Pause, resume, and conflicts.**
+
+*A user gets:* a pause or resume button on each share, and its
+conflict copies listed, each opening in the file manager.
+
+**U6.5. Add, invite, join.**
+
+*A user gets:* the quick start without a terminal: pick a folder and
+name it; paste a key and get a ticket to copy; paste a ticket and
+pick a folder.
+
+- This finishes Phase 8's "add a share and invite a second machine
+  from it, see sync state change live". The rest of Phase 8 stays
+  there, unmarked.
 
 ### Not part of this
 
