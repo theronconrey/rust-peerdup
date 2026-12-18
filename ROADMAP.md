@@ -173,7 +173,12 @@ as `paused` in `status`.
 *Decided (Dec 15, 2026):* a paused share does not serve the versions it
 has to other members. Paused means no file traffic either way.
 
-### U5. A short quick start
+### U5. A short quick start (done)
+
+As written below. The older spellings are hidden from `--help`, not
+removed. `share-join` with a ticket where the folder goes is refused,
+so that someone used to the older spelling doesn't end up with a folder
+named after a ticket. On a terminal it asks for the ticket to be pasted.
 
 *A user gets:* two machines syncing in four commands, one of them
 `whoami`, with nothing to copy but the key and the ticket.
