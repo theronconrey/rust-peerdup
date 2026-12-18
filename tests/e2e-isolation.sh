@@ -159,6 +159,19 @@ ok "share.json (it holds the topic secret) is 0600"
 
 start_a; start b; start c
 wait_for "A registers on its session bus" grep -q "registered on session bus" "$SCRATCH/a.log"
+# The interface file that ships is what this daemon answers. To update it:
+# rust-peerdup dbus-interface > dbus-1/io.github.theronconrey.Peerdup1.xml
+viabus dbus-interface >"$SCRATCH/interface.xml" || fail "dbus-interface failed"
+SHIPPED="$(dirname "$0")/../dbus-1/io.github.theronconrey.Peerdup1.xml"
+if [ -f "$SHIPPED" ]; then
+    if ! diff -u "$SHIPPED" "$SCRATCH/interface.xml"; then
+        echo "---- the daemon's interface, in full ----"
+        cat "$SCRATCH/interface.xml"
+        echo "---- end ----"
+        fail "dbus-1/io.github.theronconrey.Peerdup1.xml is not the daemon's interface"
+    fi
+    ok "the shipped interface file is the daemon's interface"
+fi
 wait_for "X's file reaches B" has b-x "x from A" x.txt
 wait_for "Y's file reaches B" has b-y "y from A" y.txt
 wait_for "Y's file reaches C" has c-y "y from A" y.txt

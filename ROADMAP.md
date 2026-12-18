@@ -131,11 +131,11 @@ folder, state, members online, and when it last changed.
 *Owner decides:* the state names, since they become part of the
 interface. Recommended: the five above.
 
-### U3. `watch` and the D-Bus signals (the signals and `watch`: done)
+### U3. `watch` and the D-Bus signals (done)
 
-Still to do, as a pull request of its own: ship the introspection XML,
-with a test that it matches what the daemon answers. What is built
-differs from the text below in two ways. A share's loop tells what
+The introspection XML came as a pull request of its own, with
+`rust-peerdup dbus-interface` to make it and a test that it is what the
+daemon answers. What is built differs from the text below in two ways. A share's loop tells what
 changed at the end of every pass (`ShareLoop::tell`), so the "snapshot"
 is only what it last told. And a conflict copy is recognized by its name
 when a version containing it appears, on whichever machine that is,
@@ -508,8 +508,8 @@ extension is JS in gnome-shell's process — IPC is the only path).
 **Still to do (status: partial):**
 - (Done: the signals `ShareStateChanged`, `Conflict`, `MemberChanged`
   and the `Status` method. "Current work", U2 and U3.)
-- Ship the introspection XML in `/usr/share/dbus-1/interfaces/`, as
-  tamarack does.
+- (Done: the introspection XML ships in
+  `/usr/share/dbus-1/interfaces/`. "Current work", U3.)
 - An API stability policy (what may change before and after 1.0).
 
 The bus name is final (decided Dec 16, 2026):

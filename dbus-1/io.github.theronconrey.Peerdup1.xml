@@ -1,0 +1,243 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!-- The daemon's D-Bus interface. Made with `rust-peerdup dbus-interface`;
+     don't edit it by hand: tests/e2e-isolation.sh compares it with what a
+     running daemon answers. -->
+<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="io.github.theronconrey.Peerdup1">
+    <!--
+     Return the daemon's identity public key as 64-char hex.
+     -->
+    <method name="Whoami">
+      <arg type="s" direction="out"/>
+    </method>
+    <!--
+     Return all configured shares as `(id, name, root_path, role,
+     created_at_rfc3339)` tuples. The second field was the topic string
+     before ticket v4; it is the share's name now, never its secret. Reads from disk (single source of
+     truth for share configs); the running daemon's spawned-task map
+     is a subset of this list (shares may exist on disk but not yet be
+     running, e.g. immediately after `share-add` before the spawn task
+     has registered).
+     -->
+    <method name="ShareList">
+      <arg type="a(sssss)" direction="out"/>
+    </method>
+    <!--
+     A share's state changed; `state` is one of `Status`' words. Also
+     sent when a share starts.
+     -->
+    <signal name="ShareStateChanged">
+      <arg name="id" type="s"/>
+      <arg name="name" type="s"/>
+      <arg name="state" type="s"/>
+    </signal>
+    <!--
+     `member` (its key in hex) joined the share (`joined`), or is no
+     longer in it.
+     -->
+    <signal name="MemberChanged">
+      <arg name="id" type="s"/>
+      <arg name="name" type="s"/>
+      <arg name="member" type="s"/>
+      <arg name="joined" type="b"/>
+    </signal>
+    <!--
+     A conflict copy appeared in the share, at `path` relative to its
+     folder: two sides changed the same file.
+     -->
+    <signal name="Conflict">
+      <arg name="id" type="s"/>
+      <arg name="name" type="s"/>
+      <arg name="path" type="s"/>
+    </signal>
+    <!--
+     What a person wants to know about each share this node is in
+     (`StatusRow`): its state in a word (`synced`, `syncing`, `waiting
+     for a key`, or `problem` with the reason in the next field), the
+     other members and how many are online, and when its files last
+     changed. Shares this node is leaving aren't listed.
+     -->
+    <method name="Status">
+      <arg type="a(sssssuux)" direction="out"/>
+    </method>
+    <!--
+     Add a new share to disk and spawn its share task. Returns the
+     allocated share id. The share is bootstrapped with this daemon as
+     auth-group Owner, mirroring the Phase 5c CLI's `share-add` body.
+     -->
+    <method name="ShareAdd">
+      <arg name="name" type="s" direction="in"/>
+      <arg name="path" type="s" direction="in"/>
+      <arg name="role" type="s" direction="in"/>
+      <arg type="s" direction="out"/>
+    </method>
+    <!--
+     Consume an invitation ticket: register the share locally, import
+     its keyring and auth log, spawn the share task. Returns the share
+     id from the ticket. The share keeps the name in the ticket.
+     -->
+    <method name="ShareJoin">
+      <arg name="ticket" type="s" direction="in"/>
+      <arg name="path" type="s" direction="in"/>
+      <arg type="s" direction="out"/>
+    </method>
+    <!--
+     `ShareJoin`, calling the share `name` on this machine.
+     -->
+    <method name="ShareJoinAs">
+      <arg name="ticket" type="s" direction="in"/>
+      <arg name="path" type="s" direction="in"/>
+      <arg name="name" type="s" direction="in"/>
+      <arg type="s" direction="out"/>
+    </method>
+    <!--
+     Author a signed `Add` op for `invitee_pubkey`, append to the local
+     auth log, and return a base64 ticket containing the keyring + log
+     snapshot so the receiver can join.
+     -->
+    <method name="ShareInvite">
+      <arg name="id" type="s" direction="in"/>
+      <arg name="invitee_pubkey" type="s" direction="in"/>
+      <arg name="role" type="s" direction="in"/>
+      <arg name="auth_role" type="s" direction="in"/>
+      <arg type="s" direction="out"/>
+    </method>
+    <!--
+     Revoke a member: append `Remove`, rotate keyring, queue per-member
+     rotation envelopes. Returns the new epoch.
+     -->
+    <method name="ShareRevoke">
+      <arg name="id" type="s" direction="in"/>
+      <arg name="peer_pubkey" type="s" direction="in"/>
+      <arg type="t" direction="out"/>
+    </method>
+    <!--
+     Current ACL members: `(hex_pubkey, role)`. Reads the local replay
+     of the share's auth log via the share task.
+     -->
+    <method name="ShareMembers">
+      <arg name="id" type="s" direction="in"/>
+      <arg type="a(ss)" direction="out"/>
+    </method>
+    <!--
+     Activity-based peer list (vector clock entries): `(hex_pubkey,
+     version_count)`. This is the same data shown by `share-peers` in
+     the CLI, served from the share task so a running daemon's freshly
+     observed peer counts are reflected without the CLI needing to poke
+     at on-disk state.
+     -->
+    <method name="SharePeers">
+      <arg name="id" type="s" direction="in"/>
+      <arg type="a(st)" direction="out"/>
+    </method>
+    <!--
+     Pause a share: until `ShareResume` it sends and fetches no files
+     and serves none, across restarts of the daemon. Membership changes
+     and key rotations still reach it. Pausing a paused share succeeds.
+     -->
+    <method name="SharePause">
+      <arg name="id" type="s" direction="in"/>
+    </method>
+    <!--
+     Resume a paused share: what is in its folder now is published,
+     and what the others changed meanwhile is fetched.
+     -->
+    <method name="ShareResume">
+      <arg name="id" type="s" direction="in"/>
+    </method>
+    <!--
+     Append a fresh epoch key to the keyring. Returns the new epoch.
+     -->
+    <method name="ShareRotateKey">
+      <arg name="id" type="s" direction="in"/>
+      <arg type="t" direction="out"/>
+    </method>
+    <!--
+     Start the share's version clocks again in a new generation. Owners
+     only. Returns the new generation; the share task tells the members
+     on its next announce tick.
+     -->
+    <method name="ShareResetClocks">
+      <arg name="id" type="s" direction="in"/>
+      <arg type="t" direction="out"/>
+    </method>
+    <!--
+     Set a share's idle timeout in seconds; 0 turns it off. Owners
+     only. The share task signs a new settings record and sends it to
+     the members on its next announce tick.
+     -->
+    <method name="ShareSet">
+      <arg name="id" type="s" direction="in"/>
+      <arg name="idle_timeout_secs" type="t" direction="in"/>
+    </method>
+    <!--
+     A share's idle timeout in seconds, 0 if off. Read from disk.
+     -->
+    <method name="ShareIdleTimeout">
+      <arg name="id" type="s" direction="in"/>
+      <arg type="t" direction="out"/>
+    </method>
+    <!--
+     Every member of a share: `(hex_pubkey, role, last_seen, added)`,
+     the times in Unix seconds or -1 when unknown. `last_seen` merges
+     every member's view; `added` is when this node first knew it.
+     -->
+    <method name="ShareActivity">
+      <arg name="id" type="s" direction="in"/>
+      <arg type="a(ssxx)" direction="out"/>
+    </method>
+    <!--
+     This node's clock by the other members' presence messages:
+     `(state, offset, peers, need)`. The state is `within` or `skewed`
+     (more than 10 minutes off), with `offset` their clocks minus ours in
+     seconds (negative: ours is ahead) over `peers` members; or
+     `too-few`, with fewer than `need` members online to tell.
+     -->
+    <method name="ShareClock">
+      <arg name="id" type="s" direction="in"/>
+      <arg type="(sxuu)" direction="out"/>
+    </method>
+    <!--
+     Remove `members` (hex) from a share in one batch, with one key
+     rotation pass, if each is still idle for longer than `idle_secs`.
+     Owners only. Refused while this node's clock looks wrong or can't
+     be checked (`ShareClock` skewed or too-few); with it in step, each
+     member must be idle by both clocks. Returns the new epoch.
+     -->
+    <method name="SharePrune">
+      <arg name="id" type="s" direction="in"/>
+      <arg name="idle_secs" type="t" direction="in"/>
+      <arg name="members" type="as" direction="in"/>
+      <arg type="t" direction="out"/>
+    </method>
+    <!--
+     `SharePrune` that goes ahead on this node's clock even if the other
+     members' clocks say it is wrong (`share-prune --yes --ignore-clock`).
+     -->
+    <method name="SharePruneIgnoringClock">
+      <arg name="id" type="s" direction="in"/>
+      <arg name="idle_secs" type="t" direction="in"/>
+      <arg name="members" type="as" direction="in"/>
+      <arg type="t" direction="out"/>
+    </method>
+    <!--
+     Leave a share: the share task signs this node's own `Remove`,
+     replaces the share's state with a tombstone (the files in the share
+     root stay) and sends the `Remove` until a member confirms it. An
+     Owner's daemon rotates the key for the remaining members. Refused
+     for the only Owner.
+     -->
+    <method name="ShareLeave">
+      <arg name="id" type="s" direction="in"/>
+    </method>
+    <!--
+     Stop the share task and remove the share's directory + shadow. Local
+     only: the other members aren't told (see `share_leave`).
+     -->
+    <method name="ShareRemove">
+      <arg name="id" type="s" direction="in"/>
+    </method>
+  </interface>
+</node>
