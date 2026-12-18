@@ -93,16 +93,23 @@ enum Cmd {
     ShareAdd {
         /// A name for the share, shown by share-list and carried in
         /// invites. Just a label: the share's id and gossip topic come from
-        /// a random secret made here, so two shares with the same name are
-        /// different shares. (--topic is the old spelling.)
-        #[arg(long, alias = "topic")]
-        name: String,
-        /// Path to the folder this share covers.
-        #[arg(long)]
-        path: PathBuf,
+        /// a random secret made here, so two machines can each have a
+        /// different share with the same name. (--name NAME --path FOLDER
+        /// is the older spelling and still works.)
+        #[arg(value_name = "NAME", conflicts_with_all = ["name", "path"])]
+        name_arg: Option<String>,
+        /// The folder this share covers.
+        #[arg(value_name = "FOLDER", requires = "name_arg")]
+        path_arg: Option<PathBuf>,
+        /// The older spelling of NAME (--topic is older still).
+        #[arg(long, alias = "topic", hide = true)]
+        name: Option<String>,
+        /// The older spelling of FOLDER.
+        #[arg(long, hide = true)]
+        path: Option<PathBuf>,
         /// Role for this peer in the share. Only sync runs; seed and leech
         /// are disabled because they are not encrypted.
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, default_value = "sync")]
         role: ShareRole,
         /// Remove members not seen for longer than this, like 30d, 12w or
         /// 6m (m = 30 days); at least 7d. An Owner's daemon removes them
@@ -224,14 +231,18 @@ enum Cmd {
     /// Consume an invitation ticket: register the share locally, import
     /// its keyring, replay the auth log.
     ShareJoin {
-        /// Ticket from `share-invite`, or `-` to read it from standard
-        /// input (recommended). A ticket holds the share's keys, and on the
-        /// command line it is visible to other local users and lands in
-        /// shell history.
-        ticket: String,
-        /// Local folder where this peer's working copy lives.
-        #[arg(long)]
-        path: PathBuf,
+        /// The folder for this machine's copy of the share. The ticket
+        /// from share-invite is read from standard input: pipe it in, or
+        /// paste it and press Ctrl-D. A ticket holds the share's keys; on
+        /// a command line it would be visible to other local users and
+        /// land in shell history. (The older spelling, with the ticket or
+        /// - here and --path FOLDER, still works.)
+        #[arg(value_name = "FOLDER")]
+        first: String,
+        /// The older spelling of FOLDER; with it, the argument is the
+        /// ticket, or - to read it from standard input.
+        #[arg(long, hide = true)]
+        path: Option<PathBuf>,
         /// What to call the share on this machine. Default: the name in
         /// the ticket. Needed when this machine already has a share with
         /// that name.
@@ -306,11 +317,14 @@ async fn main() -> Result<()> {
             cmd_serve(data_dir, !no_dbus, relays).await
         }
         Cmd::ShareAdd {
+            name_arg,
+            path_arg,
             name,
             path,
             role,
             idle_timeout,
         } => {
+            let (name, path) = add_args(name_arg, path_arg, name, path)?;
             let idle = match idle_timeout {
                 Some(s) => settings::parse_idle_timeout(&s, &settings::timing())?,
                 None => None,
@@ -393,7 +407,8 @@ async fn main() -> Result<()> {
                 None => cmd_share_invite(id, invitee_pubkey, role, auth_role).await,
             }
         }
-        Cmd::ShareJoin { ticket, path, name } => {
+        Cmd::ShareJoin { first, path, name } => {
+            let (ticket, path) = join_args(first, path)?;
             let ticket = resolve_ticket_arg(ticket)?;
             if let Some(n) = &name {
                 share::validate_name(n)?;
@@ -622,9 +637,50 @@ fn lock_for_direct_write(data_dir: &std::path::Path) -> Result<std::fs::File> {
 
 /// `-` reads the ticket from stdin; anything else is the ticket itself,
 /// with a warning, since argv is readable by other users via /proc.
+/// What `share-add` was given: NAME FOLDER, or the older --name NAME
+/// --path FOLDER. (The parser already refuses a mix of the two.)
+fn add_args(
+    name_arg: Option<String>,
+    path_arg: Option<PathBuf>,
+    name: Option<String>,
+    path: Option<PathBuf>,
+) -> Result<(String, PathBuf)> {
+    match (name_arg, path_arg, name, path) {
+        (Some(n), Some(p), None, None) | (None, None, Some(n), Some(p)) => Ok((n, p)),
+        _ => Err(anyhow!(
+            "share-add takes a name and a folder: rust-peerdup share-add NAME FOLDER"
+        )),
+    }
+}
+
+/// What `share-join` was given, as the ticket argument (`-`: standard
+/// input) and the folder. `share-join FOLDER` reads the ticket from
+/// standard input; the older `share-join TICKET --path FOLDER` has the
+/// ticket, or `-`, first.
+fn join_args(first: String, path: Option<PathBuf>) -> Result<(String, PathBuf)> {
+    match path {
+        Some(folder) => Ok((first, folder)),
+        None if first == "-" => Err(anyhow!(
+            "share-join needs the folder: rust-peerdup share-join FOLDER \
+             (the ticket is read from standard input)"
+        )),
+        // Someone used to the older spelling who left --path out: don't
+        // make a folder named after a ticket and then wait for input.
+        None if ticket::Ticket::decode(&first).is_ok() => Err(anyhow!(
+            "that is a ticket, not a folder. Run rust-peerdup share-join FOLDER \
+             and give the ticket on standard input, where other local users \
+             can't see it"
+        )),
+        None => Ok(("-".to_string(), PathBuf::from(first))),
+    }
+}
+
 fn resolve_ticket_arg(arg: String) -> Result<String> {
     if arg == "-" {
-        use std::io::Read;
+        use std::io::{IsTerminal, Read};
+        if std::io::stdin().is_terminal() {
+            eprintln!("Paste the ticket, then press Enter and Ctrl-D:");
+        }
         let mut buf = String::new();
         std::io::stdin()
             .read_to_string(&mut buf)
@@ -637,7 +693,7 @@ fn resolve_ticket_arg(arg: String) -> Result<String> {
     } else {
         eprintln!(
             "warning: the ticket was passed on the command line, where other local users can see it; \
-             next time use `share-join - --path ...` and paste it on stdin"
+             next time use `share-join FOLDER` and give it on standard input"
         );
         Ok(arg)
     }
@@ -1706,6 +1762,91 @@ mod cli_tests {
                 panic!("non-ASCII {c:?} in help text:\n{text}");
             }
         }
+    }
+
+    /// The quick start's spellings, and the older ones they replace.
+    #[test]
+    fn share_add_and_share_join_take_their_arguments_in_place() {
+        use super::{add_args, join_args, Cmd};
+        use std::path::PathBuf;
+        let add = |args: &[&str]| {
+            let mut all = vec!["rust-peerdup", "share-add"];
+            all.extend_from_slice(args);
+            match Cli::try_parse_from(all)?.cmd {
+                Cmd::ShareAdd {
+                    name_arg,
+                    path_arg,
+                    name,
+                    path,
+                    role,
+                    ..
+                } => {
+                    assert_eq!(role, super::ShareRole::Sync);
+                    add_args(name_arg, path_arg, name, path).map_err(|e| {
+                        clap::Error::raw(clap::error::ErrorKind::MissingRequiredArgument, e)
+                    })
+                }
+                _ => unreachable!(),
+            }
+        };
+        let want = ("photos".to_string(), PathBuf::from("/srv/photos"));
+        assert_eq!(add(&["photos", "/srv/photos"]).unwrap(), want);
+        assert_eq!(
+            add(&["--name", "photos", "--path", "/srv/photos"]).unwrap(),
+            want
+        );
+        assert_eq!(
+            add(&["--topic", "photos", "--path", "/srv/photos"]).unwrap(),
+            want
+        );
+        assert_eq!(
+            add(&[
+                "photos",
+                "/srv/photos",
+                "--role",
+                "sync",
+                "--idle-timeout",
+                "30d"
+            ])
+            .unwrap(),
+            want
+        );
+        // Half of one, a mix of the two, or nothing.
+        let bad: [&[&str]; 5] = [
+            &["photos"],
+            &["photos", "--path", "/srv/photos"],
+            &["photos", "/srv/photos", "--name", "other"],
+            &["--name", "photos"],
+            &[],
+        ];
+        for args in bad {
+            assert!(add(args).is_err(), "{args:?}");
+        }
+
+        let join = |args: &[&str]| {
+            let mut all = vec!["rust-peerdup", "share-join"];
+            all.extend_from_slice(args);
+            match Cli::try_parse_from(all).unwrap().cmd {
+                Cmd::ShareJoin { first, path, .. } => join_args(first, path),
+                _ => unreachable!(),
+            }
+        };
+        // The ticket comes from standard input ("-") unless it is given.
+        let folder = PathBuf::from("/srv/photos");
+        assert_eq!(
+            join(&["/srv/photos"]).unwrap(),
+            ("-".to_string(), folder.clone())
+        );
+        assert_eq!(
+            join(&["-", "--path", "/srv/photos"]).unwrap(),
+            ("-".to_string(), folder.clone())
+        );
+        assert_eq!(
+            join(&["a-ticket", "--path", "/srv/photos", "--name", "mine"]).unwrap(),
+            ("a-ticket".to_string(), folder)
+        );
+        let err = join(&["-"]).unwrap_err().to_string();
+        assert!(err.contains("needs the folder"), "{err}");
     }
 
     #[test]

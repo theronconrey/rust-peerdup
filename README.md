@@ -117,26 +117,42 @@ the binary and unit (and leaves your data directory alone).
 
 Once installed on both machines (call them **A** and **B**):
 
+Four commands. On B, print its key, which is how A names B in the invite:
+
 ```bash
-# 1. On B: print the public key so A can name you in the invite.
 rust-peerdup whoami
-#   prints:  d18c65e7…
-
-# 2. On A: create a share and invite B.
-rust-peerdup share-add --name mydemo --path ~/Sync/mydemo --role sync
-rust-peerdup share-invite mydemo <B-pubkey-hex> --auth-role writer
-#   prints the ticket string. Send it to B over a secure channel.
-
-# 3. On B: consume the ticket. "-" reads it from stdin (paste, then
-#    Ctrl-D), so it doesn't show up in /proc or your shell history.
-rust-peerdup share-join - --path ~/Sync/mydemo
-
-# 4. On both: start the daemon.
-systemctl --user enable --now rust-peerdup
-journalctl --user -u rust-peerdup -f  # watch sync events live
 ```
 
-Edits in either share root propagate within ~1–2 seconds.
+On A, make a share from a folder and invite B with that key. The second
+command prints a ticket; send it to B over a channel you trust, since it
+holds the share's keys:
+
+```bash
+rust-peerdup share-add mydemo ~/Sync/mydemo
+rust-peerdup share-invite mydemo <KEY-FROM-B>
+```
+
+On B, say where the share's files should go, then paste the ticket and
+press Ctrl-D. The ticket is read from standard input so that it doesn't
+show up in your shell history or to other users of the machine:
+
+```bash
+rust-peerdup share-join ~/Sync/mydemo
+```
+
+The daemon starts by itself the first time a command needs it. To have it
+start with your session, and to follow what it does:
+
+```bash
+systemctl --user enable --now rust-peerdup
+rust-peerdup watch
+```
+
+Edits in either folder reach the other within a second or two. B joins
+as a writer; `share-invite --auth-role reader` invites someone who can
+only read, and `--auth-role owner` someone who can invite and remove
+others. The older spellings (`share-add --name NAME --path FOLDER`,
+`share-join - --path FOLDER`) still work.
 
 `rust-peerdup status` shows how each share is doing:
 
@@ -235,7 +251,7 @@ daemon, which rotates the key once for all of them; Owners are never
 removed this way. Being offline that long counts as leaving.
 
 ```bash
-rust-peerdup share-add --name photos --path ~/Photos --role sync --idle-timeout 90d
+rust-peerdup share-add photos ~/Photos --idle-timeout 90d
 rust-peerdup share-set <share-id> --idle-timeout 30d     # or "off"; Owners only
 rust-peerdup share-members <share-id>                    # shows the timeout and LAST_SEEN
 rust-peerdup share-prune <share-id> --idle 60d           # lists, asks, removes in one batch

@@ -214,6 +214,18 @@ machine for new shares (`sharename::refuse_taken` in `share-add` and
 derive anything from it. `share-list` prints NAME, ID, ROLE, PATH; the
 test scripts read the id from the second column.
 
+### The quick start is tested
+`share-add NAME FOLDER`, `share-invite NAME KEY` and `share-join FOLDER`
+(ticket on standard input) are the README's quick start, and
+`tests/e2e-sync.sh` runs exactly those and checks that the README still
+shows them. Change the three together. The older spellings
+(`--name`/`--path`, `share-join TICKET --path FOLDER`) are hidden from
+`--help` but must keep working; the other test scripts use them, which
+is what covers that. `share-join` tells its one argument apart by
+whether `--path` is there (`join_args`), and refuses a ticket given as
+the folder. Short command names (`add`, `join`) are wanted but wait for
+the UI's vocabulary (ROADMAP.md, U5 and U6): don't add them piecemeal.
+
 ### What a person is told about a share
 `rust-peerdup status` and D-Bus `Status` (`daemon/status.rs`). The state
 is one of `synced`, `syncing`, `waiting for a key`, `paused`, or
@@ -282,14 +294,11 @@ rm -rf $PEER_A $PEER_B $ROOT_A $ROOT_B
 mkdir -p $ROOT_A
 echo "hello" > $ROOT_A/test.txt
 
+./target/debug/rust-peerdup --data-dir $PEER_A share-add demo $ROOT_A
+
 ./target/debug/rust-peerdup --data-dir $PEER_A \
-    share-add --name demo --path $ROOT_A --role sync
-
-TICKET=$(./target/debug/rust-peerdup --data-dir $PEER_A \
-    share-invite demo "$(./target/debug/rust-peerdup --data-dir $PEER_B whoami)")
-
-printf '%s' "$TICKET" | ./target/debug/rust-peerdup --data-dir $PEER_B \
-    share-join - --path $ROOT_B
+    share-invite demo "$(./target/debug/rust-peerdup --data-dir $PEER_B whoami)" \
+    | ./target/debug/rust-peerdup --data-dir $PEER_B share-join $ROOT_B
 
 # Run each in a separate terminal (or via & + wait):
 ./target/debug/rust-peerdup --data-dir $PEER_A serve --no-dbus &
