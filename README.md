@@ -52,7 +52,7 @@ writing:
 | Members leave on their own (`share-leave`, an Owner rotates the key) | ✅ Done: `tests/e2e-leave.sh` |
 | Idle-member timeout (`--idle-timeout`, `share-set`, `share-prune`) | ⚠️ In review (PR #27): `tests/e2e-idle.sh` |
 | Write permission enforced on sync announces (readers, revoked members) | ✅ Done (signed announces) |
-| 7. D-Bus IPC surface | ⚠️ Partial: CLI talks to the daemon over `io.github.theronconrey.Peerdup1`, which sends signals; no introspection file or stability policy yet |
+| 7. D-Bus IPC surface | ⚠️ Partial: CLI talks to the daemon over `io.github.theronconrey.Peerdup1`, which sends signals and ships its interface file; no stability policy yet |
 | 6a. Transport: iroh-blobs over iroh | ✅ Done (spike checks open) |
 | 6. Only members can connect (replaces the BitTorrent admission gate) | ✅ Done: a revoked member's open connections are closed, and blobs are served per share |
 | 7.5. Sync across networks | ⚠️ In progress: works via relays; conflict copies and random share topics done |
@@ -287,6 +287,12 @@ manual `systemctl --user start` needed.
 busctl --user list | grep -i peerdup     # daemon registered?
 busctl --user introspect io.github.theronconrey.Peerdup1 /io/github/theronconrey/Peerdup1
 ```
+
+To write a client, `rust-peerdup dbus-interface` prints the interface
+(methods, signals and what each is for) as introspection XML; the RPM
+installs the same file as
+`/usr/share/dbus-1/interfaces/io.github.theronconrey.Peerdup1.xml`. The
+interface may still change before 1.0.
 
 The name was `org.peerdup.Daemon1` until December 2026. After updating
 from a build that used it, restart the daemon (`systemctl --user restart

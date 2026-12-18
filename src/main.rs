@@ -273,6 +273,10 @@ enum Cmd {
     },
     /// Print this daemon's identity public key.
     Whoami,
+    /// Print the daemon's D-Bus interface as introspection XML, for
+    /// writing a client. The same file is installed in
+    /// /usr/share/dbus-1/interfaces.
+    DbusInterface,
     /// Show each share's state, how many of its other members are online,
     /// and when its files last changed.
     Status,
@@ -442,6 +446,21 @@ async fn main() -> Result<()> {
         Cmd::Whoami => match direct_dir {
             Some(dd) => cmd_whoami_direct(dd),
             None => cmd_whoami().await,
+        },
+        Cmd::DbusInterface => match direct_dir {
+            Some(_) => Err(anyhow!(
+                "dbus-interface asks a running daemon; it can't be used with --data-dir"
+            )),
+            None => {
+                print!(
+                    "{}",
+                    client::DaemonClient::connect()
+                        .await?
+                        .interface_file()
+                        .await?
+                );
+                Ok(())
+            }
         },
         Cmd::Status => match direct_dir {
             Some(dd) => cmd_status_direct(dd),

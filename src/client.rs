@@ -43,6 +43,22 @@ impl DaemonClient {
         Ok(Self { proxy })
     }
 
+    /// The daemon's interface as the introspection file that ships with
+    /// it (`interface_file`): what `rust-peerdup dbus-interface` prints.
+    pub async fn interface_file(&self) -> Result<String> {
+        let xml = self
+            .proxy
+            .introspect()
+            .await
+            .map_err(|e| map_call_err(zbus::Error::from(e)))?;
+        interface_file(&xml, crate::ipc::BUS_NAME).ok_or_else(|| {
+            anyhow::anyhow!(
+                "the daemon's introspection data has no interface {}",
+                crate::ipc::BUS_NAME
+            )
+        })
+    }
+
     pub async fn whoami(&self) -> Result<String> {
         self.call_no_args("Whoami").await
     }
@@ -207,6 +223,45 @@ impl DaemonClient {
     }
 }
 
+/// What every introspection file starts with.
+const INTERFACE_FILE_HEAD: &str = "<!-- SPDX-License-Identifier: MIT -->
+<!-- The daemon's D-Bus interface. Made with `rust-peerdup dbus-interface`;
+     don't edit it by hand: tests/e2e-isolation.sh compares it with what a
+     running daemon answers. -->
+<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"
+ \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">
+<node>
+";
+
+/// The introspection file for the interface `name`, cut out of what an
+/// object answers to `Introspect` (which lists the standard interfaces
+/// too): the head, the one interface indented by two spaces, `</node>`.
+/// `None` if the interface isn't there.
+pub fn interface_file(introspection: &str, name: &str) -> Option<String> {
+    let open = format!("<interface name=\"{name}\">");
+    let mut lines = introspection.lines().skip_while(|l| l.trim() != open);
+    let first = lines.next()?;
+    let indent = first.len() - first.trim_start().len();
+    let mut out = String::from(INTERFACE_FILE_HEAD);
+    for line in std::iter::once(first).chain(lines) {
+        // Lines are indented at least as far as the opening tag; anything
+        // that isn't (a comment's text, say) keeps what it has.
+        let cut = indent.min(line.len() - line.trim_start().len());
+        if line.trim().is_empty() {
+            out.push('\n');
+        } else {
+            out.push_str("  ");
+            out.push_str(&line[cut..]);
+            out.push('\n');
+        }
+        if line.trim() == "</interface>" {
+            out.push_str("</node>\n");
+            return Some(out);
+        }
+    }
+    None
+}
+
 /// One of the daemon's signals, as `watch` shows it. `share` is the
 /// share's name, or its id if it has none.
 #[derive(Debug, PartialEq, Eq)]
@@ -314,6 +369,60 @@ fn map_call_err(e: zbus::Error) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_interface_file_is_our_interface_and_nothing_else() {
+        let answered = "<!DOCTYPE node PUBLIC \"x\" \"y\">
+<node>
+    <interface name=\"org.freedesktop.DBus.Peer\">
+        <method name=\"Ping\">
+        </method>
+    </interface>
+    <interface name=\"io.example.Thing1\">
+        <!--
+         What it says.
+         -->
+        <method name=\"Say\">
+            <arg name=\"what\" type=\"s\" direction=\"in\"/>
+        </method>
+
+        <signal name=\"Said\">
+        </signal>
+    </interface>
+    <interface name=\"org.freedesktop.DBus.Properties\">
+    </interface>
+</node>
+";
+        let file = interface_file(answered, "io.example.Thing1").unwrap();
+        assert!(file.starts_with(INTERFACE_FILE_HEAD));
+        let body = &file[INTERFACE_FILE_HEAD.len()..];
+        assert_eq!(
+            body,
+            "  <interface name=\"io.example.Thing1\">
+      <!--
+       What it says.
+       -->
+      <method name=\"Say\">
+          <arg name=\"what\" type=\"s\" direction=\"in\"/>
+      </method>
+
+      <signal name=\"Said\">
+      </signal>
+  </interface>
+</node>
+"
+        );
+        assert!(!file.contains("Ping") && !file.contains("Properties"));
+        // Made from its own output, it comes out the same: the file can be
+        // compared with what a daemon answers.
+        assert_eq!(interface_file(&file, "io.example.Thing1").unwrap(), file);
+        assert!(interface_file(answered, "io.example.Other1").is_none());
+        assert!(interface_file(
+            "<node>\n<interface name=\"io.example.Thing1\">\n",
+            "io.example.Thing1"
+        )
+        .is_none());
+    }
 
     #[test]
     fn watch_says_each_signal_in_a_line() {

@@ -203,6 +203,19 @@ the `runtime.shares` lock long enough to look up the sender; reads
 that don't need a per-share task (`Whoami`, `ShareList`, `SharePeers`)
 go directly off `runtime.data_dir` from disk.
 
+### The interface file follows the code
+`dbus-1/io.github.theronconrey.Peerdup1.xml` is the daemon's D-Bus
+interface as introspection XML, installed in
+`/usr/share/dbus-1/interfaces`. It is made, never written:
+`rust-peerdup dbus-interface > dbus-1/io.github.theronconrey.Peerdup1.xml`
+against a running daemon, and `tests/e2e-isolation.sh` fails when the
+file differs from what the daemon answers. The doc comments on the
+methods and signals in `src/ipc.rs` are part of it, so a change to a
+method, a signal or one of those comments means making the file again
+in the same pull request. If you can't run the daemon, the failing test
+prints the daemon's interface in full between two `----` lines in the CI
+log: that text is the file.
+
 ### Shares are named by people, ids are for the machine
 A command takes a share as its name, its id, or the start of its id;
 `sharename::resolve` turns that into the id in the CLI (`share_id` in
