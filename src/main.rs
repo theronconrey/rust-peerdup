@@ -90,6 +90,7 @@ enum Cmd {
     /// Add a new share. With `--data-dir` set, writes to disk directly
     /// (Phase 2 semantics; daemon restart required to pick up). Without
     /// `--data-dir`, calls `ShareAdd` over D-Bus on the running daemon.
+    #[command(name = "add", alias = "share-add")]
     ShareAdd {
         /// A name for the share, shown by share-list and carried in
         /// invites. Just a label: the share's id and gossip topic come from
@@ -171,14 +172,16 @@ enum Cmd {
     /// they add later; you keep everything up to now. The only Owner of a
     /// share can't leave it. With --data-dir the daemon starts sending
     /// when it next starts.
+    #[command(name = "leave", alias = "share-leave")]
     ShareLeave {
         /// The share: its name, its id, or the start of its id.
         #[arg(value_name = "SHARE")]
         id: String,
     },
     /// Pause a share: it sends and fetches no files, and serves none,
-    /// until share-resume. It stays paused when the daemon restarts.
+    /// until resume. It stays paused when the daemon restarts.
     /// Membership changes and new keys still reach it.
+    #[command(name = "pause", alias = "share-pause")]
     SharePause {
         /// The share: its name, its id, or the start of its id.
         #[arg(value_name = "SHARE")]
@@ -186,6 +189,7 @@ enum Cmd {
     },
     /// Resume a paused share: what is in its folder now is shared, and
     /// what the others changed meanwhile is fetched.
+    #[command(name = "resume", alias = "share-resume")]
     ShareResume {
         /// The share: its name, its id, or the start of its id.
         #[arg(value_name = "SHARE")]
@@ -213,6 +217,7 @@ enum Cmd {
     },
     /// Print an invitation ticket for a share. Adds the invitee to the
     /// share's auth group as a side effect.
+    #[command(name = "invite", alias = "share-invite")]
     ShareInvite {
         /// The share: its name, its id, or the start of its id.
         #[arg(value_name = "SHARE")]
@@ -230,9 +235,10 @@ enum Cmd {
     },
     /// Consume an invitation ticket: register the share locally, import
     /// its keyring, replay the auth log.
+    #[command(name = "join", alias = "share-join")]
     ShareJoin {
         /// The folder for this machine's copy of the share. The ticket
-        /// from share-invite is read from standard input: pipe it in, or
+        /// from invite is read from standard input: pipe it in, or
         /// paste it and press Ctrl-D. A ticket holds the share's keys; on
         /// a command line it would be visible to other local users and
         /// land in shell history. (The older spelling, with the ticket or
@@ -667,7 +673,7 @@ fn add_args(
     match (name_arg, path_arg, name, path) {
         (Some(n), Some(p), None, None) | (None, None, Some(n), Some(p)) => Ok((n, p)),
         _ => Err(anyhow!(
-            "share-add takes a name and a folder: rust-peerdup share-add NAME FOLDER"
+            "add takes a name and a folder: rust-peerdup add NAME FOLDER"
         )),
     }
 }
@@ -680,13 +686,13 @@ fn join_args(first: String, path: Option<PathBuf>) -> Result<(String, PathBuf)> 
     match path {
         Some(folder) => Ok((first, folder)),
         None if first == "-" => Err(anyhow!(
-            "share-join needs the folder: rust-peerdup share-join FOLDER \
+            "join needs the folder: rust-peerdup join FOLDER \
              (the ticket is read from standard input)"
         )),
         // Someone used to the older spelling who left --path out: don't
         // make a folder named after a ticket and then wait for input.
         None if ticket::Ticket::decode(&first).is_ok() => Err(anyhow!(
-            "that is a ticket, not a folder. Run rust-peerdup share-join FOLDER \
+            "that is a ticket, not a folder. Run rust-peerdup join FOLDER \
              and give the ticket on standard input, where other local users \
              can't see it"
         )),
@@ -712,7 +718,7 @@ fn resolve_ticket_arg(arg: String) -> Result<String> {
     } else {
         eprintln!(
             "warning: the ticket was passed on the command line, where other local users can see it; \
-             next time use `share-join FOLDER` and give it on standard input"
+             next time use `join FOLDER` and give it on standard input"
         );
         Ok(arg)
     }
@@ -948,7 +954,7 @@ async fn cmd_share_set_paused(
         }
     }
     if paused {
-        println!("Paused {typed}: no files are sent, fetched or served until share-resume.");
+        println!("Paused {typed}: no files are sent, fetched or served until resume.");
     } else {
         println!("Resumed {typed}.");
     }
@@ -1453,7 +1459,7 @@ fn cmd_share_revoke_direct(data_dir: PathBuf, id: String, peer_pubkey_hex: Strin
     }
     auth_state.require_owner(group_id, &identity)?;
     if target == auth::MemberId(*identity.verifying_key().as_bytes()) {
-        return Err(anyhow!("to remove this node from a share, use share-leave"));
+        return Err(anyhow!("to remove this node from a share, use leave"));
     }
     if !auth_state.is_member(group_id, target) {
         return Err(anyhow!(
@@ -1780,6 +1786,40 @@ mod cli_tests {
             if let Some(c) = text.chars().find(|c| !c.is_ascii()) {
                 panic!("non-ASCII {c:?} in help text:\n{text}");
             }
+        }
+    }
+
+    /// Each short name and its `share-` name are one command, and only
+    /// the short one is in `--help`.
+    #[test]
+    fn short_names_and_share_names_are_the_same_commands() {
+        let cases: [(&str, &[&str]); 6] = [
+            ("add", &["demo", "/tmp/demo"]),
+            ("invite", &["demo", "abcd"]),
+            ("join", &["/tmp/demo"]),
+            ("pause", &["demo"]),
+            ("resume", &["demo"]),
+            ("leave", &["demo"]),
+        ];
+        let listed: Vec<String> = Cli::command()
+            .get_subcommands()
+            .filter(|c| !c.is_hide_set())
+            .map(|c| c.get_name().to_string())
+            .collect();
+        for (short, args) in cases {
+            let long = format!("share-{short}");
+            let parse = |name: &str| {
+                let mut all = vec!["rust-peerdup", name];
+                all.extend_from_slice(args);
+                let cli = Cli::try_parse_from(all).unwrap_or_else(|e| panic!("{name}: {e}"));
+                std::mem::discriminant(&cli.cmd)
+            };
+            assert_eq!(parse(short), parse(&long), "{short} and {long} differ");
+            assert!(
+                listed.iter().any(|n| n == short),
+                "{short} is not in --help"
+            );
+            assert!(!listed.contains(&long), "{long} is in --help");
         }
     }
 

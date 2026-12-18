@@ -85,7 +85,7 @@ them do):
 - Two Owners revoking or rotating at the same moment can leave the share
   unable to publish until one of them runs `share-rotate-key` (it fails
   closed; see "Old keys after revocation").
-- Leaving a share (`share-leave`) is not a revocation of trust. The
+- Leaving a share (`leave`) is not a revocation of trust. The
   leaver keeps everything it had up to its leave, including every key up
   to the epoch current then, and can read anything encrypted under those
   keys that it gets hold of. An Owner's daemon rotates the key after the

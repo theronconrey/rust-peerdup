@@ -366,7 +366,7 @@ p2panda's confidential (PSI) discovery only hides topics that have
 entropy.
 
 Now (`src/share.rs`):
-- `share-add` makes a `TopicSecret`, 32 bytes from the OS RNG.
+- `add` makes a `TopicSecret`, 32 bytes from the OS RNG.
 - share id = `hex(blake3::derive_key("rust-peerdup 2026-11-26 share id
   v1", secret))[..16]`; gossip topic = `blake3::derive_key("rust-peerdup
   2026-11-26 gossip topic v1", secret)`. blake3's KDF mode with one
@@ -378,8 +378,8 @@ Now (`src/share.rs`):
   carried in tickets; at most 256 bytes and no control characters,
   since another machine's ticket supplies it. Never hashed.
   One machine keeps the names of its shares apart (decided Dec 11, 2026):
-  `share-add` and `share-join` refuse one already in use there
-  (`sharename::refuse_taken`), and `share-join --name` (D-Bus
+  `add` and `join` refuse one already in use there
+  (`sharename::refuse_taken`), and `join --name` (D-Bus
   `ShareJoinAs`) calls the joined share something else locally. That is
   what lets a command take a name where it took an id
   (`sharename::resolve`). Shares from before the rule may share a name;
@@ -758,7 +758,7 @@ provably can't collide with any 32-byte Ed25519 pubkey (different
 preimage space).
 
 ### Ticket carries the full auth-log snapshot
-`share-invite` runs `Add(invitee)` *before* generating the ticket and
+`invite` runs `Add(invitee)` *before* generating the ticket and
 embeds the entire current op log. The receiver replays it via
 `AuthState::apply_remote` (signature-verified), then verifies that its
 own pubkey appears as a member; otherwise the join is refused. This
@@ -1195,7 +1195,7 @@ So `AuthState` enforces the shape of the log itself (`check_shape`):
 - every other op must have dependencies.
 
 The first `Create` therefore always comes from the share's creator: from
-`share-add` on their machine, or from the ticket on a joiner's, whose log
+`add` on their machine, or from the ticket on a joiner's, whose log
 is replayed and checked (`Ticket::verified_auth_state`) before anything
 is written. A share whose `auth.log` is empty is refused at start, since
 its first gossiped op would otherwise define the group. If you add
@@ -1204,7 +1204,7 @@ it a log that begins with the real `Create`.
 
 ## Joining writes share.json last
 
-`share-join` (direct and D-Bus) decodes the ticket, checks it was issued
+`join` (direct and D-Bus) decodes the ticket, checks it was issued
 for our key, and replays and verifies its auth log, requiring that no op
 waits for a missing dependency and that we are a member, before it writes
 anything. Then `ticket::install_join` writes `keys.bin`, `auth.log` and
@@ -1212,7 +1212,7 @@ anything. Then `ticket::install_join` writes `keys.bin`, `auth.log` and
 directory without `share.json`, so the daemon never starts a share with
 missing keys or membership. If a write fails the directory is removed,
 and a directory without `share.json` (an interrupted join) is replaced on
-the next join. `share-add` likewise writes `auth.log` before `share.json`
+the next join. `add` likewise writes `auth.log` before `share.json`
 and refuses a share that already exists.
 
 ## Direct mode takes the daemon lock
@@ -1244,7 +1244,7 @@ Since 0.7 (upstream #1234) the CRDT applies a `Remove` whose author is
 the removed member, whatever their access level; 0.5.2 required a manager.
 peerdup counts every `Remove` in effect toward the required key epoch
 (`required_epoch = 1 + removals`), and only an Owner can mint the next key.
-peerdup now uses this for `share-leave` (next section). `check_self_remove`
+peerdup now uses this for `leave` (next section). `check_self_remove`
 accepts a self-removal from anyone who was a member at the op's
 dependencies, except the only Owner there, and refuses it from a
 non-member. The rule reads only the op and its causal past, so every node
@@ -1267,7 +1267,7 @@ Upstream details this relies on (checked in the 0.8.2 source,
 
 Existing `auth.log` files that hold a self-removal of the only Owner (an
 Owner could `share-revoke` itself before) no longer replay; `share-revoke`
-of yourself now points to `share-leave`. Accepted (Theron, 2026-11-30),
+of yourself now points to `leave`. Accepted (Theron, 2026-11-30),
 with the next section.
 
 ### A share whose `auth.log` no longer replays
@@ -1283,7 +1283,7 @@ and `tests/e2e-leave.sh` (a damaged log on B) cover it.
 
 ## Members leave on their own
 
-`share-leave <id>` (`ShareLeave` over D-Bus, `ShareCommand::Leave`):
+`leave <id>` (`ShareLeave` over D-Bus, `ShareCommand::Leave`):
 
 1. **The op.** `daemon::leave_share` authors our own `Remove`
    (`AuthState::leave`, which refuses the only Owner and non-members with
@@ -1307,7 +1307,7 @@ and `tests/e2e-leave.sh` (a damaged log on B) cover it.
    daemon picks the tombstone up at its next start. If a leave stops
    between saving the `Remove` and writing the tombstone, the share task
    finishes it at start (`has_left`); if it stops after, start-up drops
-   the leftover share directory. A second `share-leave` doesn't sign a
+   the leftover share directory. A second `leave` doesn't sign a
    second op (`has_left`): two leaves on different heads would cancel
    each other upstream (above).
 
@@ -1429,7 +1429,7 @@ broken while the daemon serves the other.
 
 ## Idle members
 
-A share can carry an idle timeout (`share-add --idle-timeout`,
+A share can carry an idle timeout (`add --idle-timeout`,
 `share-set <id> --idle-timeout <dur|off>`; off by default, at least 7
 days; `30d`, `12w`, `6m` = 180 days, `1y`). Members no one has seen for
 longer are removed by an Owner's daemon and the key rotates.
@@ -1496,7 +1496,7 @@ body, and v4 builds ignored the bytes read count, so an older build still
 joins (without the setting), and a ticket without a record is byte-for-
 byte a v4 ticket. A joiner checks the record against the ticket's
 verified auth log (an Owner's, for this share) and refuses the join if it
-fails, before writing anything; `share-join` prints the timeout.
+fails, before writing anything; `join` prints the timeout.
 
 **Enforcement** (`idle::may_enforce`, `daemon::idle_due`), checked hourly:
 - only Owners; the designated Owner (`AuthState::designated_owner`, the

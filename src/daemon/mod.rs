@@ -357,7 +357,7 @@ pub async fn serve(
     let no_shares_at_start = configs.is_empty() && tombstone::load_all(&data_dir).is_empty();
     let rt = Arc::new(start_runtime(data_dir, identity, relays).await?);
     if no_shares_at_start {
-        tracing::warn!("no shares configured; daemon will idle. Add some with `peerdup share-add` (or via D-Bus).");
+        tracing::warn!("no shares configured; daemon will idle. Add some with `rust-peerdup add` (or via D-Bus).");
     }
 
     {
@@ -555,7 +555,7 @@ async fn run_share(
             share_id = %config.id,
             "this share was made before random topics: its lobby topic derives from its \
              name, which others can guess (its content topics derive from its keys); \
-             re-create it with share-add to get a random one"
+             re-create it with add to get a random one"
         );
     }
     tracing::info!(

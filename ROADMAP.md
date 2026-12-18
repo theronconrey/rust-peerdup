@@ -230,7 +230,9 @@ can't show that a window looks right, and the agent can't see one.
 
 The pieces:
 
-**U6.1. Short command names.** No UI yet; it settles the words first.
+**U6.1. Short command names (done).** No UI yet; it settles the words
+first. As written; the `share-` names are hidden aliases, and messages
+that name one of the six commands use the short name.
 
 - The six names above, for the commands `share-add`, `share-invite`,
   `share-join`, `share-pause`, `share-resume` and `share-leave`.

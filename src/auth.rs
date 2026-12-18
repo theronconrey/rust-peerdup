@@ -365,7 +365,7 @@ impl AuthState {
         {
             return Err(anyhow!(
                 "this node is the share's only Owner; a share without an Owner can never \
-                 rotate its key again. Invite another Owner first (share-invite \
+                 rotate its key again. Invite another Owner first (invite \
                  --auth-role owner), or drop the share on this machine only with share-remove"
             ));
         }

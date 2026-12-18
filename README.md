@@ -49,7 +49,7 @@ writing:
 | 5c. `p2panda-auth` group CRDT integration | ✅ Done |
 | 5d. Auto key rotation on revocation | ✅ Done; new versions under pre-revocation keys are refused and the current version is re-encrypted |
 | 5e. 4-peer revocation e2e test | ✅ Done |
-| Members leave on their own (`share-leave`, an Owner rotates the key) | ✅ Done: `tests/e2e-leave.sh` |
+| Members leave on their own (`leave`, an Owner rotates the key) | ✅ Done: `tests/e2e-leave.sh` |
 | Idle-member timeout (`--idle-timeout`, `share-set`, `share-prune`) | ⚠️ In review (PR #27): `tests/e2e-idle.sh` |
 | Write permission enforced on sync announces (readers, revoked members) | ✅ Done (signed announces) |
 | 7. D-Bus IPC surface | ⚠️ Partial: CLI talks to the daemon over `io.github.theronconrey.Peerdup1`, which sends signals and ships its interface file; no stability policy yet |
@@ -128,8 +128,8 @@ command prints a ticket; send it to B over a channel you trust, since it
 holds the share's keys:
 
 ```bash
-rust-peerdup share-add mydemo ~/Sync/mydemo
-rust-peerdup share-invite mydemo <KEY-FROM-B>
+rust-peerdup add mydemo ~/Sync/mydemo
+rust-peerdup invite mydemo <KEY-FROM-B>
 ```
 
 On B, say where the share's files should go, then paste the ticket and
@@ -137,7 +137,7 @@ press Ctrl-D. The ticket is read from standard input so that it doesn't
 show up in your shell history or to other users of the machine:
 
 ```bash
-rust-peerdup share-join ~/Sync/mydemo
+rust-peerdup join ~/Sync/mydemo
 ```
 
 The daemon starts by itself the first time a command needs it. To have it
@@ -149,10 +149,11 @@ rust-peerdup watch
 ```
 
 Edits in either folder reach the other within a second or two. B joins
-as a writer; `share-invite --auth-role reader` invites someone who can
+as a writer; `invite --auth-role reader` invites someone who can
 only read, and `--auth-role owner` someone who can invite and remove
-others. The older spellings (`share-add --name NAME --path FOLDER`,
-`share-join - --path FOLDER`) still work.
+others. The older spellings (`share-add`, `share-invite`, `share-join`
+and the like, `add --name NAME --path FOLDER`, `join - --path FOLDER`)
+still work.
 
 `rust-peerdup status` shows how each share is doing:
 
@@ -166,10 +167,10 @@ and the key that follows isn't here yet; local changes go out when it
 is), `paused`, or `problem:` with the reason. PEERS is how many of the share's
 other members are connected to this machine now.
 
-`rust-peerdup share-pause mydemo` stops a share on this machine: it sends
+`rust-peerdup pause mydemo` stops a share on this machine: it sends
 and fetches no files and serves none to the other members, and shows as
 `paused`. It stays paused when the daemon or the machine restarts, until
-`rust-peerdup share-resume mydemo`. Changes to who is in the share, and
+`rust-peerdup resume mydemo`. Changes to who is in the share, and
 new keys, still reach a paused share, so a member removed elsewhere is
 removed here too. On resume, what you changed in the folder is shared
 and what the others changed is fetched; a file changed on both sides
@@ -196,7 +197,7 @@ Every command that takes a share takes its name (`share-members mydemo`).
 The name is a label for people: the share's id and gossip topic come from
 a random secret, which the invite carries, so two machines can each have
 a different share called `photos`. On one machine a name means one share:
-`share-add` refuses a name already in use there, and so does `share-join`,
+`add` refuses a name already in use there, and so does `join`,
 which takes `--name` to call the share something else on this machine.
 Where a name won't do (two older shares with the same one, or a name cut
 short by `share-list`), use the id from `share-list`, or the first few
@@ -235,7 +236,7 @@ it (see `SECURITY.md`).
 Any member can leave a share on its own; the only Owner can't:
 
 ```bash
-rust-peerdup share-leave <share-id>
+rust-peerdup leave <share-id>
 ```
 
 The share is removed from this machine at once (the files in the share
@@ -251,7 +252,7 @@ daemon, which rotates the key once for all of them; Owners are never
 removed this way. Being offline that long counts as leaving.
 
 ```bash
-rust-peerdup share-add photos ~/Photos --idle-timeout 90d
+rust-peerdup add photos ~/Photos --idle-timeout 90d
 rust-peerdup share-set <share-id> --idle-timeout 30d     # or "off"; Owners only
 rust-peerdup share-members <share-id>                    # shows the timeout and LAST_SEEN
 rust-peerdup share-prune <share-id> --idle 60d           # lists, asks, removes in one batch
@@ -271,7 +272,7 @@ without copying anything; where they differ, the newer version wins and
 the other side's changes are kept as conflict copies.
 
 Durations are a number and `d`, `w`, `m` (30 days) or `y`. Invites carry
-the timeout, and `share-join` prints it. What last-seen times reveal, and
+the timeout, and `join` prints it. What last-seen times reveal, and
 what a member can and can't do with them, is in `SECURITY.md`.
 
 ## D-Bus IPC

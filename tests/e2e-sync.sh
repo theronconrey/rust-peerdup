@@ -93,29 +93,29 @@ head -c 3000000 /dev/urandom > "$ROOT_A/docs/blob.bin"   # spans many chunks
 # name, and once by the start of its id.
 NAME="e2e-sync-$$"
 # The quick start in the README, command for command: whoami on B;
-# share-add NAME FOLDER and share-invite NAME KEY on A; share-join FOLDER
+# add NAME FOLDER and invite NAME KEY on A; join FOLDER
 # on B, with the ticket on standard input. (The other tests use the older
 # spellings, which must keep working.)
-"$BIN" --data-dir "$DATA_A" share-add "$NAME" "$ROOT_A" >/dev/null
+"$BIN" --data-dir "$DATA_A" add "$NAME" "$ROOT_A" >/dev/null
 "$BIN" --data-dir "$DATA_A" share-list | awk 'NR==2' | grep -q "^$NAME " \
     || fail "share-list doesn't lead with the share's name"
 SHARE_ID="$("$BIN" --data-dir "$DATA_A" share-list | awk -v n="$NAME" 'NR>1 && $1==n {print $2}')"
 [ -n "$SHARE_ID" ] || fail "no share id from share-list"
 PUB_B="$("$BIN" --data-dir "$DATA_B" whoami)"
-"$BIN" --data-dir "$DATA_A" share-invite "$NAME" "$PUB_B" 2>/dev/null >"$SCRATCH/ticket"
+"$BIN" --data-dir "$DATA_A" invite "$NAME" "$PUB_B" 2>/dev/null >"$SCRATCH/ticket"
 # A ticket where the folder goes is refused before anything is made.
-if "$BIN" --data-dir "$DATA_B" share-join "$(cat "$SCRATCH/ticket")" </dev/null >"$SCRATCH/join.out" 2>&1; then
-    fail "share-join took a ticket for a folder"
+if "$BIN" --data-dir "$DATA_B" join "$(cat "$SCRATCH/ticket")" </dev/null >"$SCRATCH/join.out" 2>&1; then
+    fail "join took a ticket for a folder"
 fi
 grep -q "that is a ticket, not a folder" "$SCRATCH/join.out" || { cat "$SCRATCH/join.out"; fail "wrong error for a ticket given as the folder"; }
-"$BIN" --data-dir "$DATA_B" share-join "$ROOT_B" <"$SCRATCH/ticket" >/dev/null
+"$BIN" --data-dir "$DATA_B" join "$ROOT_B" <"$SCRATCH/ticket" >/dev/null
 rm -f "$SCRATCH/ticket"
 # The README's quick start is these commands: if it grows a flag, this
 # test no longer runs what it shows.
 README="$(dirname "$0")/../README.md"
 if [ -f "$README" ]; then
-    for shown in 'rust-peerdup whoami' 'rust-peerdup share-add mydemo ~/Sync/mydemo' \
-        'rust-peerdup share-invite mydemo <KEY-FROM-B>' 'rust-peerdup share-join ~/Sync/mydemo'; do
+    for shown in 'rust-peerdup whoami' 'rust-peerdup add mydemo ~/Sync/mydemo' \
+        'rust-peerdup invite mydemo <KEY-FROM-B>' 'rust-peerdup join ~/Sync/mydemo'; do
         grep -qxF "$shown" "$README" || fail "the README's quick start no longer has: $shown"
     done
 fi
@@ -269,7 +269,7 @@ ok "no conflict copies from the reset"
 
 info "A share paused while its daemon is stopped starts paused"
 kill -TERM "$PID_B"; wait "$PID_B" 2>/dev/null || true; PID_B=""
-"$BIN" --data-dir "$DATA_B" share-pause "$NAME" >/dev/null
+"$BIN" --data-dir "$DATA_B" pause "$NAME" >/dev/null
 "$BIN" --data-dir "$DATA_B" status 2>/dev/null | grep -Eq "^$NAME +paused " \
     || fail "status --data-dir doesn't show the share as paused"
 "$BIN" --data-dir "$DATA_B" serve --no-dbus >>"$LOG_B" 2>&1 & PID_B=$!
@@ -278,7 +278,7 @@ echo "while B is paused" > "$ROOT_A/during-pause.txt"
 sleep 15   # more than one announce round
 [ ! -e "$ROOT_B/during-pause.txt" ] || fail "a paused share fetched a file"
 kill -TERM "$PID_B"; wait "$PID_B" 2>/dev/null || true; PID_B=""
-"$BIN" --data-dir "$DATA_B" share-resume "$NAME" >/dev/null
+"$BIN" --data-dir "$DATA_B" resume "$NAME" >/dev/null
 "$BIN" --data-dir "$DATA_B" serve --no-dbus >>"$LOG_B" 2>&1 & PID_B=$!
 wait_for "the file arrives once B is resumed" grep -qx "while B is paused" "$ROOT_B/during-pause.txt"
 wait_for "trees agree after the pause" same_tree
