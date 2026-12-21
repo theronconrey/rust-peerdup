@@ -1056,6 +1056,31 @@ arm reads, so the rotation goes out on the next 10-second tick without
 a restart. The on-disk write is still done so a daemon crash during
 the broadcast tick doesn't lose the rotation.
 
+## The desktop app shares a crate with the daemon, and nothing else
+
+`peerdup-gtk` is a second `[[bin]]` of this crate with
+`required-features = ["gtk"]`, and `gtk4` and `libadwaita` are optional
+dependencies of that feature. Three things about that are not obvious:
+
+- **The daemon's binary doesn't link GTK even when the feature is on.**
+  The RPM builds both binaries in one `%cargo_build -f gtk`, so cargo
+  passes every dependency to both. rustc only links a crate a binary
+  names, and `src/` names neither, so `rust-peerdup` has no GTK in it and
+  its package no GTK in its requirements. CI checks both (`ldd`,
+  `rpm -qR`). A `use gtk` anywhere under `src/` would break that.
+- **`cargo vendor-filterer` leaves optional dependencies as empty stubs**
+  unless it is run with `--all-features`. The stub has the crate's name
+  and no items, so the failure is an unresolved import in the RPM build
+  only (`could not find prelude in adw`), while `cargo build` from the
+  registry works.
+- **Not a workspace**, on purpose: `%cargo_build`, `%cargo_install`,
+  `%cargo_test` and the license macros take one crate and its features.
+
+The app uses GLib's D-Bus (`gio::DBusProxy`), not zbus. zbus here is
+built with the `tokio` feature for the daemon, and features are unified
+across one crate's binaries: a zbus in the app would want a tokio
+runtime that a GTK main loop doesn't have.
+
 ## Things that look wrong but aren't
 
 ### The LWW winner doesn't merge the loser's clock

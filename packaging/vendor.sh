@@ -34,7 +34,11 @@ trap 'rm -rf "$work"' EXIT
 
 # Fedora's architectures (%{rust_arches}, as Fedora's rustc names them).
 # Not a glob: that would include targets Fedora's rustc can't describe.
+# --all-features: the crates of the optional features too (gtk, the
+# desktop app). Without it they are vendored as empty stubs and the RPM,
+# which builds with gtk, doesn't compile.
 (cd "$repo" && cargo vendor-filterer \
+    --all-features \
     --platform=x86_64-unknown-linux-gnu \
     --platform=i686-unknown-linux-gnu \
     --platform=aarch64-unknown-linux-gnu \

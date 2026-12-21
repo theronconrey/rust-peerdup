@@ -317,9 +317,34 @@ When no session bus is detected at `serve` time (no
 auto-skips IPC registration and runs in legacy mode without surface
 churn — the container test rig depends on this.
 
+## The desktop app
+
+`peerdup-gtk` ("Peerdup" in the applications list) is a GTK 4 and
+libadwaita window for the daemon, in the RPM's `rust-peerdup-gtk`
+subpackage; the daemon installs without it and without GTK. It is early:
+this version only says whether the daemon is running and how many shares
+it has. Shares are still managed with the `rust-peerdup` command; what
+comes next is ROADMAP.md, "U6. The UI".
+
+From source it is behind a cargo feature, since it needs GTK's and
+libadwaita's headers (`dnf install gtk4-devel libadwaita-devel`):
+
+```bash
+cargo run --features gtk --bin peerdup-gtk
+```
+
+The app is a D-Bus client of the daemon and nothing more: it shares no
+code with it and reads none of its files.
+
 ## Layout
 
 ```
+ui/
+├── main.rs           The desktop app, peerdup-gtk (the gtk feature): window, D-Bus calls
+└── words.rs          Everything the window says; where translation will hook in
+
+data/                 The app's .desktop file, AppStream metainfo, icon and man page
+
 src/
 ├── main.rs           CLI: parsing, dispatch
 ├── daemon/           The running daemon; everything in it is reached as daemon::name
@@ -373,7 +398,11 @@ tests/e2e-isolation.sh target/debug/rust-peerdup   # two shares; live revoke ove
 tests/e2e-leave.sh     target/debug/rust-peerdup   # a member leaves; the owner rotates the key
 tests/e2e-idle.sh      /path/to/test-build         # idle member removed (needs --features idle-test-hooks)
 tests/e2e-xnet.sh      target/debug/rust-peerdup   # two isolated networks (docker)
+tests/ui-start.sh      target/debug/peerdup-gtk    # the app starts with no screen and quits (needs weston)
 ```
+
+`tests/ui-start.sh` shows that the app starts, not that its window looks
+right: nothing in CI sees the window.
 
 ## Contributing
 

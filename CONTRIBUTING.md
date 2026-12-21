@@ -56,7 +56,9 @@ Where this file and those disagree, those win; open an issue to fix this file.
   tarball, the way the Rust guidelines allow when there is no other way:
   - `packaging/vendor.sh` makes it, filtered to Linux targets with
     `cargo vendor-filterer` (no prebuilt Windows or macOS libraries), and
-    reproducibly.
+    reproducibly. It vendors with `--all-features`: the RPM builds with
+    the `gtk` feature, and without that flag the optional crates are
+    vendored as empty stubs.
   - `%cargo_prep -v vendor`; no `%cargo_generate_buildrequires`; no `-devel`
     subpackage.
   - `%cargo_vendor_manifest` writes `cargo-vendor.txt`, shipped as
@@ -80,6 +82,11 @@ Where this file and those disagree, those win; open an issue to fix this file.
   address book) would compile its own copy, so the spec sets
   `LIBSQLITE3_SYS_USE_PKG_CONFIG=1` and `packaging/vendor.sh` drops the
   bundled sources. CI checks the installed binary links `libsqlite3`.
+- The desktop app (`peerdup-gtk`, the `gtk` cargo feature) is the
+  `rust-peerdup-gtk` subpackage, so that the daemon installs without GTK.
+  GTK 4 and libadwaita are linked from the system (`pkgconfig(gtk4)`,
+  `pkgconfig(libadwaita-1)`); the gtk4 and libadwaita crates are bindings
+  and compile no C. `%check` validates its `.desktop` file and metainfo.
 - Builds work offline (as in `mock` and Copr's build step). `rpmlint` must
   be clean, or each remaining warning explained in `rust-peerdup.rpmlintrc`.
 - The version lives in `Cargo.toml`; the spec's `Version:` must match it (CI

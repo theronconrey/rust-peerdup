@@ -35,8 +35,24 @@ bincode = { version = "2", features = ["serde"] }
 crypto_box = "0.9"
 ed25519-dalek = "3"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
+# The desktop app only (the `gtk` feature, below). Both link the system's
+# libraries; nothing of GTK is compiled here.
+gtk = { package = "gtk4", version = "0.11", optional = true }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_4"], optional = true }
+
+# The desktop app, built only with the `gtk` feature. It shares no module
+# with the daemon: it is a D-Bus client of it (ui/main.rs).
+[[bin]]
+name = "peerdup-gtk"
+path = "ui/main.rs"
+required-features = ["gtk"]
 
 [features]
+# The desktop app, peerdup-gtk. Needs GTK 4 and libadwaita's headers; the
+# RPM builds with it and puts the app in its own subpackage. The daemon's
+# binary is the same with or without it, and links neither library (CI
+# checks).
+gtk = ["dep:gtk", "dep:adw"]
 # Test builds only, never the RPM (%cargo_build uses the default features):
 # with PEERDUP_TEST_IDLE_UNIT=seconds, idle timeouts accept seconds and run
 # on short test timing (src/settings.rs, TEST_SECONDS), for

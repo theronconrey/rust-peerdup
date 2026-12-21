@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<component type="desktop-application">
+  <id>io.github.theronconrey.Peerdup</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Peerdup</name>
+  <summary>Keep folders in sync between your machines</summary>
+  <description>
+    <p>
+      Peerdup keeps folders in sync between your machines without a central
+      server. Machines find each other and copy files directly where they
+      can, and everything that leaves a machine is encrypted with keys only
+      the members of a share hold.
+    </p>
+    <p>
+      This is the window for the rust-peerdup daemon. This version shows
+      whether the daemon is running; shares are managed with the
+      rust-peerdup command.
+    </p>
+  </description>
+  <developer id="io.github.theronconrey">
+    <name>Theron Conrey</name>
+  </developer>
+  <launchable type="desktop-id">io.github.theronconrey.Peerdup.desktop</launchable>
+  <url type="homepage">https://github.com/theronconrey/rust-peerdup</url>
+  <url type="bugtracker">https://github.com/theronconrey/rust-peerdup/issues</url>
+  <content_rating type="oars-1.1"/>
+  <provides>
+    <binary>peerdup-gtk</binary>
+  </provides>
+</component>
