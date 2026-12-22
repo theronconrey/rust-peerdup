@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="#1c71d8"/>
+  <rect x="8" y="8" width="112" height="56" rx="24" fill="#3584e4"/>
+  <rect x="8" y="40" width="112" height="24" fill="#3584e4"/>
+  <!-- the folder behind -->
+  <path d="M28 40h20l6 7h28a5 5 0 0 1 5 5v26a5 5 0 0 1-5 5H28a5 5 0 0 1-5-5V45a5 5 0 0 1 5-5z" fill="#99c1f1"/>
+  <!-- the folder in front: the same one, on another machine -->
+  <path d="M46 56h20l6 7h28a5 5 0 0 1 5 5v26a5 5 0 0 1-5 5H46a5 5 0 0 1-5-5V61a5 5 0 0 1 5-5z" fill="#ffffff"/>
+  <!-- two arrows: it goes both ways -->
+  <g fill="none" stroke="#1c71d8" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M56 76h30m-8-7 8 7"/>
+    <path d="M90 88H60m8 7-8-7"/>
+  </g>
+</svg>

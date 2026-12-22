@@ -210,11 +210,11 @@ can't show that a window looks right, and the agent can't see one.
 1. **Toolkit and language:** GTK4 + libadwaita, in Rust (gtk4-rs), as
    Phase 8 says. It is an ordinary window, so it works on any desktop.
    No GNOME Shell extension in U6.
-2. **Where it lives:** this repository, as a second crate (`ui/`, a
-   workspace member) with its own binary, in its own RPM subpackage, so
-   that installing the daemon doesn't install GTK. The daemon's crate
-   doesn't depend on it, nor it on the daemon's: it is a D-Bus client of
-   `io.github.theronconrey.Peerdup1` and uses nothing else.
+2. **Where it lives:** this repository, as a second binary (`ui/`) in
+   its own RPM subpackage, so that installing the daemon doesn't install
+   GTK. It shares no module with the daemon: it is a D-Bus client of
+   `io.github.theronconrey.Peerdup1` and uses nothing else. (Written
+   first as a second crate in a workspace; U6.2 says why it isn't.)
 3. **App id:** `io.github.theronconrey.Peerdup`.
 4. **The first version does:** list the shares with their state, live;
    show conflict copies; pause and resume; add a folder, invite, join.
@@ -241,12 +241,21 @@ that name one of the six commands use the short name.
   other test scripts keep the `share-` names, which is what covers
   those.
 
-**U6.2. An app that builds, packages and starts.**
+**U6.2. An app that builds, packages and starts (done).**
+
+One thing turned out differently from what is written below. The app is
+a second binary of the same crate behind a cargo feature (`gtk`), not a
+second crate in a workspace: Fedora's cargo macros build, install,
+test and list the licenses of one crate with its features, and a
+workspace would have meant doing each of those by hand. What the
+decision was for still holds and CI checks it: the daemon's package
+neither requires nor links GTK. gtk4-rs builds with Fedora's rustc and
+vendors once `packaging/vendor.sh` is told to take optional features.
 
 *A user gets:* "Peerdup" in the applications list, opening a window
 that says whether the daemon answers.
 
-- The `ui/` crate, its `.desktop` file, AppStream metainfo and icon,
+- The app in `ui/`, its `.desktop` file, AppStream metainfo and icon,
   and the RPM subpackage. CI runs `desktop-file-validate` and
   `appstreamcli validate`, and starts the app without a display.
 - `Cargo.lock` grows: `License:` and `BuildRequires:` are updated and

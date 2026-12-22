@@ -33,7 +33,7 @@ jobs:
         run: >
           dnf -y install glibc-langpack-en git-core rpm-build rpmdevtools rpmlint
           cargo rust clippy rustfmt cargo-rpm-macros cargo-vendor-filterer xz
-          systemd dbus-daemon
+          systemd dbus-daemon weston dejavu-sans-fonts
 
       - uses: actions/checkout@v7
 
@@ -62,6 +62,12 @@ jobs:
           cargo clippy --locked --all-targets --features topic-test-hooks -- -D warnings
           cargo build --locked --features topic-test-hooks
           cp target/debug/rust-peerdup /tmp/rust-peerdup-topic-hooks
+          # The desktop app (the gtk feature): the same checks, and it
+          # starts with no screen. Nobody sees its window here.
+          cargo clippy --locked --all-targets --features gtk -- -D warnings
+          cargo test --locked --features gtk --bin peerdup-gtk
+          cargo build --locked --features gtk --bin peerdup-gtk
+          tests/ui-start.sh target/debug/peerdup-gtk
 
       - name: Spec and Cargo.toml agree on the version
         run: |
@@ -97,6 +103,18 @@ jobs:
       - name: Install and smoke-test the package
         run: |
           dnf -y install "$HOME"/rpmbuild/RPMS/*/rust-peerdup-[0-9]*.rpm
+          # The daemon's package doesn't bring GTK with it: that is what
+          # the gtk subpackage is for.
+          if rpm -qR rust-peerdup | grep -Ei 'gtk|adwaita'; then
+            echo "the daemon's package requires GTK"; exit 1
+          fi
+          if ldd /usr/bin/rust-peerdup | grep -Ei 'gtk|adwaita'; then
+            echo "the daemon is linked with GTK"; exit 1
+          fi
+          # The desktop app: installed, it starts with no screen and quits.
+          dnf -y install "$HOME"/rpmbuild/RPMS/*/rust-peerdup-gtk-[0-9]*.rpm
+          tests/ui-start.sh /usr/bin/peerdup-gtk
+          desktop-file-validate /usr/share/applications/io.github.theronconrey.Peerdup.desktop
           # Two installed daemons sync a share over iroh-blobs.
           tests/e2e-sync.sh /usr/bin/rust-peerdup
           tests/e2e-revoke.sh /usr/bin/rust-peerdup

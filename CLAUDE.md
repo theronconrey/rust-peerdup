@@ -248,6 +248,21 @@ alias; the other test scripts use it, and a unit test holds the two
 together. The remaining commands keep their `share-` names until the
 owner decides otherwise: don't shorten more of them piecemeal.
 
+### The desktop app is a D-Bus client and nothing else
+`peerdup-gtk` (`ui/`, built only with the `gtk` feature, shipped in the
+`rust-peerdup-gtk` subpackage) talks to the daemon through
+`io.github.theronconrey.Peerdup1` with GLib's own D-Bus (`gio`), on
+GTK's main loop: no zbus and no tokio in it. Don't `mod` or `#[path]`
+anything from `src/` into it, and don't read the daemon's files from it;
+if the app needs something, the interface grows (and its file with it).
+Every string a person reads goes through `words::tr`, and what a string
+says is decided in a plain function in `ui/words.rs` with a test, as in
+the daemon. The daemon's package must not require or link GTK: CI checks
+both, so a dependency moved from optional to always-on fails there.
+`tests/ui-start.sh` starts the app under a headless compositor; it shows
+that the app starts and quits, never that a window looks right (the
+owner looks: ROADMAP.md, U6).
+
 ### What a person is told about a share
 `rust-peerdup status` and D-Bus `Status` (`daemon/status.rs`). The state
 is one of `synced`, `syncing`, `waiting for a key`, `paused`, or
@@ -297,6 +312,7 @@ cargo test               # unit tests, next to the code they test
 cargo test -- --list     # what there is (don't write a count in a doc)
 tests/check-notes.sh     # the notes name nothing that is gone (CI runs it)
 cargo check              # quick type-check without codegen
+cargo clippy --all-targets --features gtk -- -D warnings   # the desktop app too (needs gtk4-devel, libadwaita-devel)
 ```
 
 End-to-end test (two daemons on one machine; CI runs it against the RPM):

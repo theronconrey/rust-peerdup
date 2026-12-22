@@ -19,7 +19,9 @@ Summary:        Encrypted peer-to-peer folder sync daemon
 # rust-peerdup itself is MIT. The rest is the licenses of the crates it is
 # statically linked with (cargo-vendor.txt), as %%cargo_license_summary
 # prints them in the build log (CI shows it too), with each AND-ed term
-# listed once. Update this when Cargo.lock changes.
+# listed once. Update this when Cargo.lock changes. It covers both
+# binaries, so the gtk subpackage has the same tag: the gtk4 and libadwaita
+# crates and what they need are MIT or already listed.
 License:        MIT AND Apache-2.0 AND BSD-3-Clause AND BSL-1.0 AND CC0-1.0 AND CDLA-Permissive-2.0 AND ISC AND MPL-2.0 AND Unicode-3.0 AND Unlicense AND Zlib AND (Apache-2.0 OR BSL-1.0) AND (Apache-2.0 OR GPL-2.0-only) AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR MIT) AND (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) AND (BSD-2-Clause OR Apache-2.0 OR MIT) AND (BSD-3-Clause OR MIT OR Apache-2.0) AND (CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception) AND (CC0-1.0 OR MIT-0 OR Apache-2.0) AND (MIT OR Apache-2.0) AND (MIT OR Apache-2.0 OR BSD-1-Clause) AND (MIT OR Apache-2.0 OR LGPL-2.1-or-later) AND (MIT OR Apache-2.0 OR Zlib) AND (Unlicense OR MIT) AND (Zlib OR Apache-2.0 OR MIT)
 URL:            https://github.com/theronconrey/rust-peerdup
 Source0:        %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
@@ -38,6 +40,13 @@ BuildRequires:  gcc
 # library instead of the copy libsqlite3-sys would compile
 # (LIBSQLITE3_SYS_USE_PKG_CONFIG below; vendor.sh also drops its sources).
 BuildRequires:  pkgconfig(sqlite3)
+# The desktop app (the gtk subpackage) links the system's GTK 4 and
+# libadwaita; the gtk4 and libadwaita crates are bindings only.
+BuildRequires:  pkgconfig(gtk4)
+BuildRequires:  pkgconfig(libadwaita-1) >= 1.4
+# %%check validates the app's .desktop file and metainfo.
+BuildRequires:  desktop-file-utils
+BuildRequires:  appstream
 
 # The session bus, which starts the daemon on the first CLI call.
 Requires:       dbus-common
@@ -54,22 +63,41 @@ keys that rotate when a member is removed.
 It runs as a per-user service with a D-Bus API on the session bus, started
 on demand; the rust-peerdup command drives it.
 
+%package gtk
+Summary:        Desktop app for the rust-peerdup folder sync daemon
+Requires:       %{name}%{?_isa} = %{version}-%{release}
+Requires:       hicolor-icon-theme
+
+%description gtk
+Peerdup's window: a GTK 4 and libadwaita app for the rust-peerdup daemon,
+which it talks to over D-Bus. It is a package of its own so that the
+daemon can be installed without GTK.
+
 %prep
 %autosetup -n %{name}-%{version} -p1 -a1
 %cargo_prep -v vendor
 
 %build
 export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
-%cargo_build
-%{cargo_license_summary}
-%{cargo_license} > LICENSE.dependencies
+# The gtk feature adds the desktop app's binary, peerdup-gtk; the
+# daemon's binary is the same without it.
+%cargo_build -f gtk
+%{cargo_license_summary -f gtk}
+%{cargo_license -f gtk} > LICENSE.dependencies
 %cargo_vendor_manifest
 help2man --no-info --no-discard-stderr \
     --name="encrypted peer-to-peer folder sync daemon" \
     --output=rust-peerdup.1 target/rpm/rust-peerdup
 
 %install
-%cargo_install
+%cargo_install -f gtk
+install -Dpm 0644 data/peerdup-gtk.1 %{buildroot}%{_mandir}/man1/peerdup-gtk.1
+install -Dpm 0644 data/io.github.theronconrey.Peerdup.desktop \
+    %{buildroot}%{_datadir}/applications/io.github.theronconrey.Peerdup.desktop
+install -Dpm 0644 data/io.github.theronconrey.Peerdup.metainfo.xml \
+    %{buildroot}%{_metainfodir}/io.github.theronconrey.Peerdup.metainfo.xml
+install -Dpm 0644 data/io.github.theronconrey.Peerdup.svg \
+    %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/io.github.theronconrey.Peerdup.svg
 install -Dpm 0644 rust-peerdup.1 %{buildroot}%{_mandir}/man1/rust-peerdup.1
 install -Dpm 0644 systemd/rust-peerdup.service \
     %{buildroot}%{_userunitdir}/rust-peerdup.service
@@ -80,7 +108,11 @@ install -Dpm 0644 dbus-1/io.github.theronconrey.Peerdup1.xml \
 
 %check
 export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
-%cargo_test
+%cargo_test -f gtk
+desktop-file-validate \
+    %{buildroot}%{_datadir}/applications/io.github.theronconrey.Peerdup.desktop
+appstreamcli validate --no-net \
+    %{buildroot}%{_metainfodir}/io.github.theronconrey.Peerdup.metainfo.xml
 
 %post
 %systemd_user_post rust-peerdup.service
@@ -99,6 +131,15 @@ export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
 %{_userunitdir}/rust-peerdup.service
 %{_datadir}/dbus-1/services/io.github.theronconrey.Peerdup1.service
 %{_datadir}/dbus-1/interfaces/io.github.theronconrey.Peerdup1.xml
+
+%files gtk
+%license LICENSE LICENSE.dependencies cargo-vendor.txt
+%doc README.md
+%{_bindir}/peerdup-gtk
+%{_mandir}/man1/peerdup-gtk.1*
+%{_datadir}/applications/io.github.theronconrey.Peerdup.desktop
+%{_metainfodir}/io.github.theronconrey.Peerdup.metainfo.xml
+%{_datadir}/icons/hicolor/scalable/apps/io.github.theronconrey.Peerdup.svg
 
 %changelog
 * Tue Nov 24 2026 Theron Conrey <theron@conrey.org> - 0.1.0-1

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+[Desktop Entry]
+Type=Application
+Name=Peerdup
+GenericName=Folder Sync
+Comment=Keep folders in sync between your machines
+Exec=peerdup-gtk
+Icon=io.github.theronconrey.Peerdup
+Terminal=false
+Categories=GNOME;GTK;Network;FileTransfer;
+Keywords=sync;folder;share;backup;
+StartupNotify=true

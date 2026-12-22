@@ -1,0 +1,22 @@
+.\" SPDX-License-Identifier: MIT
+.TH PEERDUP-GTK 1 "December 2026" "rust-peerdup" "User Commands"
+.SH NAME
+peerdup-gtk \- desktop app for the rust-peerdup folder sync daemon
+.SH SYNOPSIS
+.B peerdup-gtk
+.SH DESCRIPTION
+.B peerdup-gtk
+is the window for
+.BR rust-peerdup (1).
+It appears as "Peerdup" in the applications list. It talks to the daemon
+over D-Bus on the session bus, which starts the daemon if it isn't
+running, and it reads none of the daemon's files itself.
+.PP
+This version shows whether the daemon is running and how many shares it
+has. Shares are managed with
+.BR rust-peerdup (1).
+.PP
+Only one instance runs: starting it again brings the window of the
+running one forward. Ctrl+Q quits.
+.SH SEE ALSO
+.BR rust-peerdup (1)
