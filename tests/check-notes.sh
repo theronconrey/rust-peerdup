@@ -38,7 +38,7 @@ fi
 ALLOW="tests/notes-allow.txt"
 
 # Where a name may legitimately live.
-TREE=(src tests Cargo.toml packaging systemd dbus-1 .github rust-peerdup.spec install.sh uninstall.sh)
+TREE=(src ui data tests Cargo.toml packaging systemd dbus-1 .github rust-peerdup.spec install.sh uninstall.sh)
 EXISTING_TREE=()
 for p in "${TREE[@]}"; do
     [ -e "$p" ] && EXISTING_TREE+=("$p")
@@ -72,7 +72,7 @@ check_token() {
     [ -n "$t" ] || return 0
 
     # 1. Paths.
-    if [[ "$t" =~ ^(src|tests|packaging|systemd|dbus-1|\.github)/[A-Za-z0-9_./-]+$ ]]; then
+    if [[ "$t" =~ ^(src|ui|data|tests|packaging|systemd|dbus-1|\.github)/[A-Za-z0-9_./-]+$ ]]; then
         local path="${t%%:*}"
         [ -e "$path" ] || report "$file" "$line" "$tok" "no such path"
         return 0
