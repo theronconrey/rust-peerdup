@@ -265,7 +265,14 @@ that says whether the daemon answers.
   Fedora's rustc and vendors cleanly. If it doesn't, that is a stop
   (gate 7), with what was found.
 
-**U6.3. The shares, live.**
+**U6.3. The shares, live (done).**
+
+As written, with two additions. The app also asks every 15 seconds, for
+what no signal tells: who is online, how long ago the files changed, a
+share that is gone (a share that stops sends no signal). And only the
+first question, or "Try Again", may start the daemon: the ones on a
+signal or the timer don't, so a daemon someone stopped stays stopped
+while the window is open.
 
 *A user gets:* every share with its name, folder and state, changing
 as the daemon's signals arrive, and a plain message when the daemon

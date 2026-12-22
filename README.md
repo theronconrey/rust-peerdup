@@ -322,9 +322,15 @@ churn — the container test rig depends on this.
 `peerdup-gtk` ("Peerdup" in the applications list) is a GTK 4 and
 libadwaita window for the daemon, in the RPM's `rust-peerdup-gtk`
 subpackage; the daemon installs without it and without GTK. It is early:
-this version only says whether the daemon is running and how many shares
-it has. Shares are still managed with the `rust-peerdup` command; what
-comes next is ROADMAP.md, "U6. The UI".
+this version lists the shares with their folder, their state, who else
+is online and when the files last changed, and follows the daemon as
+those change. It can't change anything yet: shares are still managed
+with the `rust-peerdup` command. What comes next is ROADMAP.md, "U6. The
+UI".
+
+Opening the app starts the daemon if it isn't running. If the daemon
+stops while the app is open, the app says so and offers to try again; it
+doesn't start it again by itself.
 
 From source it is behind a cargo feature, since it needs GTK's and
 libadwaita's headers (`dnf install gtk4-devel libadwaita-devel`):
@@ -399,10 +405,12 @@ tests/e2e-leave.sh     target/debug/rust-peerdup   # a member leaves; the owner 
 tests/e2e-idle.sh      /path/to/test-build         # idle member removed (needs --features idle-test-hooks)
 tests/e2e-xnet.sh      target/debug/rust-peerdup   # two isolated networks (docker)
 tests/ui-start.sh      target/debug/peerdup-gtk    # the app starts with no screen and quits (needs weston)
+tests/ui-start.sh      target/debug/peerdup-gtk target/debug/rust-peerdup   # and follows a live share
 ```
 
-`tests/ui-start.sh` shows that the app starts, not that its window looks
-right: nothing in CI sees the window.
+`tests/ui-start.sh` shows that the app starts and, from its debug log,
+what it says it is showing; not that its window looks right. Nothing in
+CI sees the window.
 
 ## Contributing
 

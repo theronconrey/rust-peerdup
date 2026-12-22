@@ -68,6 +68,7 @@ jobs:
           cargo test --locked --features gtk --bin peerdup-gtk
           cargo build --locked --features gtk --bin peerdup-gtk
           tests/ui-start.sh target/debug/peerdup-gtk
+          tests/ui-start.sh target/debug/peerdup-gtk target/debug/rust-peerdup
 
       - name: Spec and Cargo.toml agree on the version
         run: |
@@ -114,6 +115,7 @@ jobs:
           # The desktop app: installed, it starts with no screen and quits.
           dnf -y install "$HOME"/rpmbuild/RPMS/*/rust-peerdup-gtk-[0-9]*.rpm
           tests/ui-start.sh /usr/bin/peerdup-gtk
+          tests/ui-start.sh /usr/bin/peerdup-gtk /usr/bin/rust-peerdup
           desktop-file-validate /usr/share/applications/io.github.theronconrey.Peerdup.desktop
           # Two installed daemons sync a share over iroh-blobs.
           tests/e2e-sync.sh /usr/bin/rust-peerdup
