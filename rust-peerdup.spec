@@ -90,6 +90,9 @@ help2man --no-info --no-discard-stderr \
     --output=rust-peerdup.1 target/rpm/rust-peerdup
 
 %install
+# %%cargo_install compiles again: without this, libsqlite3-sys looks for the
+# bundled sources vendor.sh removed, and the build fails.
+export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
 %cargo_install -f gtk
 install -Dpm 0644 data/peerdup-gtk.1 %{buildroot}%{_mandir}/man1/peerdup-gtk.1
 install -Dpm 0644 data/io.github.theronconrey.Peerdup.desktop \

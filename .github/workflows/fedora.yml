@@ -11,10 +11,6 @@ on:
     branches: [main]
   pull_request:
 
-env:
-  # Link Fedora's SQLite, as the spec does, not libsqlite3-sys's bundled copy.
-  LIBSQLITE3_SYS_USE_PKG_CONFIG: "1"
-
 permissions:
   contents: read
 
@@ -49,6 +45,11 @@ jobs:
 
       # Fedora's Rust, not rustup's: this is the compiler the RPM is built with.
       - name: Code checks
+        # Link Fedora's SQLite, as the spec does, not libsqlite3-sys's
+        # bundled copy. Set here only: the RPM build below must get it from
+        # the spec alone, as it does in Copr.
+        env:
+          LIBSQLITE3_SYS_USE_PKG_CONFIG: "1"
         run: |
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
