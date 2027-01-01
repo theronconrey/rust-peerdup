@@ -568,7 +568,12 @@ p2panda-net 0.8's address book stores data in SQLite through sqlx, and
 `libsqlite3-sys` would compile its bundled copy. The spec sets
 `LIBSQLITE3_SYS_USE_PKG_CONFIG=1` (checked first in its build script, so it
 overrides the `bundled` feature) and links Fedora's SQLite;
-`packaging/vendor.sh` drops the bundled sources.
+`packaging/vendor.sh` drops the bundled sources. It is exported in every
+spec section that runs cargo (`%build`, `%install`, `%check`):
+`%cargo_install` compiles again, and without it the build fails looking for
+`sqlite3/sqlite3.c`. CI sets it only on its code-checks step, so that its
+RPM build gets it from the spec alone, as Copr does; set job-wide, it once
+hid a missing export in `%install` that failed the first Copr build.
 
 ## Encryption (Phase 4) design notes
 

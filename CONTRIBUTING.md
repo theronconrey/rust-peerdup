@@ -80,7 +80,8 @@ Where this file and those disagree, those win; open an issue to fix this file.
     `CDLA-Permissive-2.0` in `License:` comes from).
 - SQLite is linked from the system: `libsqlite3-sys` (under p2panda-net's
   address book) would compile its own copy, so the spec sets
-  `LIBSQLITE3_SYS_USE_PKG_CONFIG=1` and `packaging/vendor.sh` drops the
+  `LIBSQLITE3_SYS_USE_PKG_CONFIG=1` in every section that runs cargo
+  (`%build`, `%install`, `%check`) and `packaging/vendor.sh` drops the
   bundled sources. CI checks the installed binary links `libsqlite3`.
 - The desktop app (`peerdup-gtk`, the `gtk` cargo feature) is the
   `rust-peerdup-gtk` subpackage, so that the daemon installs without GTK.
