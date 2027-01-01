@@ -12,11 +12,19 @@ It appears as "Peerdup" in the applications list. It talks to the daemon
 over D-Bus on the session bus, which starts the daemon if it isn't
 running, and it reads none of the daemon's files itself.
 .PP
-This version shows whether the daemon is running and how many shares it
-has. Shares are managed with
+This version lists the shares with their folder, their state, who else is
+online and when the files last changed, and follows the daemon as those
+change. Shares are managed with
 .BR rust-peerdup (1).
+.PP
+If the daemon stops while the window is open, the window says so and
+offers to try again, which starts the daemon.
 .PP
 Only one instance runs: starting it again brings the window of the
 running one forward. Ctrl+Q quits.
+.SH ENVIRONMENT
+.TP
+.B G_MESSAGES_DEBUG=peerdup
+Print what the window is showing each time it changes.
 .SH SEE ALSO
 .BR rust-peerdup (1)

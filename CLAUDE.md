@@ -259,9 +259,17 @@ Every string a person reads goes through `words::tr`, and what a string
 says is decided in a plain function in `ui/words.rs` with a test, as in
 the daemon. The daemon's package must not require or link GTK: CI checks
 both, so a dependency moved from optional to always-on fails there.
-`tests/ui-start.sh` starts the app under a headless compositor; it shows
-that the app starts and quits, never that a window looks right (the
-owner looks: ROADMAP.md, U6).
+The window is drawn from one thing: `words::view` of what `Status`
+answered (`Ui::refresh`, `Ui::show`). A signal, the daemon coming or
+going, and a 15-second timer all just ask again; don't patch the screen
+from a signal's arguments, or the screen and the daemon drift apart.
+Only the first question and "Try Again" may start the daemon
+(`NO_AUTO_START` otherwise). `Ui::show` writes `words::debug_line` to
+the debug log on every change, and `tests/ui-start.sh` reads it: that
+script starts the app under a headless compositor, with a daemon if
+given one, and shows that the app starts, says it is showing the right
+thing and quits, never that a window looks right (the owner looks:
+ROADMAP.md, U6). Change `debug_line`'s form and the script together.
 
 ### What a person is told about a share
 `rust-peerdup status` and D-Bus `Status` (`daemon/status.rs`). The state
