@@ -53,7 +53,100 @@ does, this section wins.
 
 ---
 
-## Current work: what a user sees
+## Current work: 0.1.0
+
+Decided Jan 1, 2027, in a review of the project's state. 0.1.0 is the
+release the Python peerdup's users move to, so "stable" means, for it:
+
+- installable with `dnf` from the `theron/peerdup` Copr project;
+- on-disk and wire formats versioned, and `bincode` replaced, so a share
+  made on 0.1.0 survives every later upgrade;
+- two real machines on different networks sync, one of them behind NAT;
+- a guide for moving from the Python peerdup, whose repository is then
+  archived.
+
+It is a daemon and CLI release: the desktop app (U6) follows as 0.2. The
+bar for v1.0 (Phase 10) is unchanged.
+
+Six stages, R1 to R6, in order, each its own pull request or a short
+series, with the gates of "How each stage goes" (below). Unlike U1 to U6,
+R2 and R3 may change names, the wire format and tickets: that is what
+they are for, and each lists its decisions first. What membership and
+key rotation do stays out of bounds.
+
+### R1. The documents say what is true
+
+*A user gets:* a README, ROADMAP and CLAUDE.md that describe today's
+state and this plan; `.packit.yaml` and the install commands pointing at
+`theron/peerdup`, the owner's Fedora account.
+
+### R2. The name is peerdup
+
+Package and subpackage (`peerdup`, `peerdup-gtk`), the command, the
+systemd unit, the data directory, the man page and the GitHub
+repository. The crate and the tracing target follow.
+
+*Owner decides, first:* three collisions with the Python peerdup, which
+its users still have installed while they move.
+
+1. The command: the Python one is `peerdup` in `~/.local/bin`, ahead of
+   `/usr/bin` on most `PATH`s. Recommended: the migration guide
+   uninstalls it first, and the new `peerdup` prints a warning when it
+   finds the Python one's files.
+2. The data directory: both would be `~/.local/share/peerdup`, which the
+   Python uninstaller offers to delete. Recommended: keep the Rust one
+   apart (`~/.local/share/peerdup/rust`, or a new name) until the Python
+   one is archived.
+3. The repository name: the Python repository is renamed first (for
+   example `peerdup-python`), then this one becomes `peerdup`. The Python
+   installer is run as `curl …/peerdup/main/install.sh | sh`; after the
+   rename that URL reaches this repository's `install.sh`, which builds
+   from source. Recommended: `install.sh` refuses to run, and points to
+   the guide, when it finds a Python peerdup install.
+
+The Copr project's "Packit allowed forge projects" lists both names
+already; the Packit app follows a renamed repository by itself.
+
+### R3. Formats that last
+
+The core of Phase 7.6, before anything is frozen.
+
+*Owner decides, first:* each of the three candidates to take out (Scope),
+one at a time, since what is removed isn't frozen into the formats.
+
+- A version field on every on-disk format and every gossip message.
+- `bincode` replaced (unmaintained, RUSTSEC-2025-0141), with the signed
+  bytes defined explicitly. This invalidates every signature and
+  `auth.log`, which costs nothing before 0.1.0 and strands users after.
+- Old formats from before the first release dropped, not read.
+- `chacha20poly1305` 0.11 (closed as Dependabot #32, redone here).
+- `cargo deny` in CI, fuzzing of the ticket, gossip and auth decoders,
+  and `rust-version` in `Cargo.toml`.
+- A D-Bus API stability policy (Phase 7's last item).
+
+### R4. What peerdup users would miss
+
+*A user gets:* transfer rates in `status`; a `share info` command;
+pause-and-ask on conflict, with commands to list conflicts and resolve
+one (Phase 3, INTEGRATION_NOTES "Deferred work"). Bandwidth limits and
+installers for Ubuntu, Debian and macOS wait until after 0.1.0.
+
+### R5. Two real machines
+
+The part of Phase 7.5's done bar that 0.1.0 needs: two machines on
+different networks, one behind NAT, sync a share; the spike checks for
+crash and resume (3) and store durability (4) pass; and moving a share
+from the Python peerdup onto files that already match fetches nothing
+again (an end-to-end test, since the guide promises it).
+
+### R6. The release
+
+A semver policy and a NEWS file; a signed tag `v0.1.0`; the GitHub release
+that Packit builds into `theron/peerdup`; `dnf install peerdup` checked on
+a clean Fedora; the migration guide published. Then the Python
+repository gets a last commit pointing here and is archived.
+
+## What a user sees (U1 to U6)
 
 The plan for the list above, written Dec 11, 2026. Six stages, in order,
 each its own pull request (U3 may be two). A stage starts when the one
@@ -67,9 +160,8 @@ before it is merged.
 2. **Draft pull request.** One stage, one purpose. A change that only
    moves code and a change in behaviour are never the same pull request.
 3. **CI is the judge.** Format, clippy, unit tests, the RPM build and the
-   end-to-end tests all green before the pull request leaves draft. (The
-   agent's environment can't build the crate, so nothing is called done
-   on a local check.)
+   end-to-end tests all green before the pull request leaves draft.
+   Nothing is called done on a local check alone.
 4. **Tests come with the behaviour.** A decision goes in a plain function
    with unit tests (CLAUDE.md, "Where the daemon's code is"); what a user
    types is exercised in `tests/e2e-sync.sh` or `tests/e2e-dbus.sh`.
@@ -198,6 +290,10 @@ harder to add.
 
 ### U6. The UI (Phase 8)
 
+*Parked (decided Jan 1, 2027) until after 0.1.0, which ships as a CLI
+release; the app follows as 0.2. U6.3 waits in its pull request (#57).*
+
+
 Planned Dec 17, 2026, against the interface U1 to U5 left. It goes in
 five pieces, one pull request each, in this order, with the gates above
 and one more: **a piece that changes what is seen is run and looked at by
@@ -292,9 +388,10 @@ pick a folder.
 
 ### Not part of this
 
-The candidates to take out (above) stay undecided and untouched. So do
-Phases 7.5, 7.6, 9 and 10, except where a stage here finishes one of
-their items; that stage then marks it done there.
+The candidates to take out (above) are decided in R3 of 0.1.0. Phases
+7.5 and 7.6 are taken up by 0.1.0 where it needs them; 9 and 10 stay
+untouched, except where a stage finishes one of their items; that stage
+then marks it done there.
 
 ---
 
@@ -309,13 +406,13 @@ their items; that stage then marks it done there.
 | 5. ACL via p2panda-auth | ✅ Done: membership, invites, revocation, key rotation, members-only connections, signed announces applied only from Writers and Owners | — |
 | 6a. Transport decision | ✅ Decided: iroh-blobs over iroh (see `INTEGRATION_NOTES.md`, "Transport: iroh-blobs"); spike checks open | — |
 | 6. Swarm admission gate | ✅ Replaced: members-only connection gate on the iroh endpoint (`access.rs`); no librqbit hook needed | — |
-| 7. D-Bus IPC surface | ⚠️ Partial: methods and activation done; no signals, bus name not final | 1 week |
-| 7.5. Make it real across machines | 👉 In progress: cross-network sync, members-only connections (live ones closed on revocation) and signed announces, per-share blob access, random share topics, old key epochs refused after a revocation, fetches off the loop, size limits and conflict copies done (all in CI) | 2–3 weeks left |
-| 7.6. Formats and release engineering | Planned | 1–2 weeks |
-| 8. Linux UI (GTK4/libadwaita app) | Planned | 6–10 weeks |
+| 7. D-Bus IPC surface | ⚠️ Partial: methods, signals, activation, final bus name and the interface file done (U1 to U3); no API stability policy | part of 7.6 |
+| 7.5. Make it real across machines | 👉 In progress: the protocol items are done and in CI (containers, through a relay); tests on real networks and most spike checks are open. The part 0.1.0 needs is R5 | R5 |
+| 7.6. Formats and release engineering | Planned: the core of 0.1.0 (R3, R6) | R3, R6 |
+| 8. Linux UI (GTK4/libadwaita app) | ⚠️ Begun as U6 (U6.1, U6.2 done; U6.3 in review); parked until after 0.1.0 | 6–10 weeks |
 | 9. Other platforms (Linux Flatpak GUI; Windows, macOS) | Planned | 8–12 weeks |
 | 10. Production hardening | Planned | Ongoing |
-| F. Fedora packaging | ✅ Copr (theronconrey/peerdup), Fedora CI, Packit; Fedora proper is a parallel track | ongoing |
+| F. Fedora packaging | ✅ Packit builds every pull request and push to `main` in Copr (since Jan 1, 2027); releases go to `theron/peerdup`, empty until 0.1.0; Fedora proper is a parallel track | ongoing |
 
 "Partial" means the phase's own done criteria below aren't met yet, even
 where most of its deliverables have landed. The gaps are what Phase 7.5
@@ -331,7 +428,7 @@ closes; a UI on top of them would show them to users.
 | 5d. Auto key rotation on revocation | ✅ Done |
 | 5e. 4-peer revocation e2e test | ✅ Done (`tests/e2e-revoke.sh`) |
 | Members leave on their own | ✅ Done: `share-leave`, auto-rotation by the lowest-id Owner (`tests/e2e-leave.sh`); two Owners leaving at once is a known gap |
-| Idle-member timeout | 🧪 Spike (PR #27): per-share `--idle-timeout`, signed last-seen views (wire v5), removal by the designated Owner in one batch, `share-prune` (`tests/e2e-idle.sh`) |
+| Idle-member timeout | ✅ Done (PR #27): per-share `--idle-timeout`, signed last-seen views, removal by the designated Owner in one batch, `share-prune`, and a clock-skew guard (PR #29) (`tests/e2e-idle.sh`). A candidate to take out (Scope) |
 
 **Total to v1.0:** roughly 10–14 months of focused work from here. The
 earlier 6–9 month figure left out cross-machine sync (7.5), format and
@@ -594,9 +691,9 @@ extension is JS in gnome-shell's process — IPC is the only path).
 
 **Still to do (status: partial):**
 - (Done: the signals `ShareStateChanged`, `Conflict`, `MemberChanged`
-  and the `Status` method. "Current work", U2 and U3.)
+  and the `Status` method. "What a user sees", U2 and U3.)
 - (Done: the introspection XML ships in
-  `/usr/share/dbus-1/interfaces/`. "Current work", U3.)
+  `/usr/share/dbus-1/interfaces/`. "What a user sees", U3.)
 - An API stability policy (what may change before and after 1.0).
 
 The bus name is final (decided Dec 16, 2026):
@@ -641,7 +738,8 @@ would put these gaps in front of users.
   still trust the revoked peer until they hear of it (INTEGRATION_NOTES,
   "Old keys after revocation").*
 - Decrypt into a staging directory and check the version hash before
-  anything is renamed into the share root.
+  anything is renamed into the share root. *Done: staged under
+  `<root>/.peerdup/staging/`, renamed in only after every check.*
 - Conflict copies (`name (conflict from <peer> <date>).ext`) instead of
   silent last-write-wins. *Done (`daemon::commit_remote`).*
 - Random 32-byte share topics generated at `share-add` and carried in the
@@ -658,17 +756,22 @@ would put these gaps in front of users.
   (rotation chunks and the rotator's Owner ops). Done: `src/topics.rs`,
   `tests/e2e-topics.sh` (INTEGRATION_NOTES, "Epoch topics").*
 - Bind rotation signatures to the share (group id in the signed bytes).
+  *Done (rotation signatures v2, `src/rotation.rs`).*
 - Auth CRDT: process remote ops on a copy and commit only on success; cap
   the pending buffer; check the group id; check the local role before
-  authoring invites or revocations.
+  authoring invites or revocations. *Done: a failed op rebuilds the state
+  from the log; the pending buffer is capped; ops for another group and
+  invites or revocations by non-Owners are refused (`src/auth.rs`).*
 - Tickets read from stdin or a file, not the command line (`/proc` and
-  shell history expose them).
+  shell history expose them). *Done: `join` reads the ticket from standard
+  input (U5).*
 - Hide file names and sizes from the swarm (hashed or encrypted shadow
   paths).
 - Bring Seed and Leech back through the encrypted path, or drop them.
   (They are disabled for now because they transfer plaintext.)
 - A written threat model (moved here from Phase 10, since the README makes
-  security claims).
+  security claims). *Written: INTEGRATION_NOTES, "Threat model: wire-only",
+  and SECURITY.md, "Who is trusted".*
 
 **Done criteria:** tmt multihost plans on Testing Farm, run by Packit
 against the Copr build: two Fedora VMs on different subnets plus one behind
@@ -825,13 +928,14 @@ across all three.
 ### Track F — Fedora packaging (parallel)
 
 **Done:** the RPM spec (Fedora Rust guidelines, vendored crates), Packit
-builds into the `theronconrey/peerdup` Copr project, Fedora CI on
+builds into the `theron/peerdup` Copr project, Fedora CI on
 `fedora:latest` and rawhide (rpmlint, install smoke test), Dependabot, and a
 weekly upkeep check. See `CONTRIBUTING.md`.
 
 **Toward Fedora proper (upstream-first):**
 - Settle the final package name before units, the bus name, the data
-  directory and the firewalld service lock in. `rust-` is Fedora's prefix
+  directory and the firewalld service lock in. *Decided Jan 1, 2027: the
+  name is peerdup, changed before 0.1.0 (R2).* `rust-` is Fedora's prefix
   for crate library packages, and a reviewer will question an application
   named `rust-peerdup`.
 - Ask the Fedora Rust SIG about packaging the p2panda, iroh/n0 and librqbit

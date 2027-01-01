@@ -20,7 +20,7 @@ Never include real invite tickets, `identity.key` or `keys.bin`; make
 throwaway ones.
 
 You'll get an acknowledgement within a week. Fixes are released through
-the [theronconrey/peerdup](https://copr.fedorainfracloud.org/coprs/theronconrey/peerdup/)
+the [theron/peerdup](https://copr.fedorainfracloud.org/coprs/theron/peerdup/)
 Copr project, and the advisory is published once a fixed build is
 available.
 

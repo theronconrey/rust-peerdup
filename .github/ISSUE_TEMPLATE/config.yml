@@ -5,5 +5,5 @@ contact_links:
     url: https://github.com/theronconrey/rust-peerdup/security/advisories/new
     about: Privately, please. SECURITY.md says what to include.
   - name: Copr builds and packages
-    url: https://copr.fedorainfracloud.org/coprs/theronconrey/peerdup/
-    about: Build logs and the package list for the theronconrey/peerdup Copr project.
+    url: https://copr.fedorainfracloud.org/coprs/theron/peerdup/
+    about: Build logs and the package list for the theron/peerdup Copr project.

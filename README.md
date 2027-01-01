@@ -6,56 +6,41 @@ over [iroh](https://iroh.computer/) for content transfer. File contents and
 names are encrypted end to end, multi-master, and it runs as a long-lived
 daemon managing multiple shares.
 
-## Why a separate Rust implementation
+## rust-peerdup and peerdup
 
 The original [`peerdup`](https://github.com/theronconrey/peerdup) is a
-Python project. This repo is a parallel Rust implementation, kept side by
-side rather than replacing it, for two reasons:
+Python project on libtorrent, unchanged since April 2026. It is frozen:
+this repository replaces it, and takes the name peerdup before its first
+release, 0.1.0. The Python repository is archived the day 0.1.0 can be
+installed, with a guide for moving shares over (ROADMAP.md, "Current work:
+0.1.0").
 
-1. **Putting `p2panda` through its paces.** p2panda is a Rust-native
-   ecosystem of crates for decentralised application building. Doing a
-   real implementation against it — gossip, encryption, group auth, sync —
-   surfaces things a sample app wouldn't. Findings live in
-   [`INTEGRATION_NOTES.md`](INTEGRATION_NOTES.md).
-2. **Cross-platform packaging flexibility.** The eventual goal includes
-   a GNOME Shell extension on Linux and a native app on Windows (and
-   probably macOS). Rust makes the Windows and macOS builds dramatically
-   more tractable than the Python+libtorrent stack would have, and a
-   single codebase that compiles for all three is easier to ship than
-   per-platform variants.
-
-This repo makes different design calls (iroh-blobs instead of libtorrent,
-p2panda instead of a registry), and it has no registry or relay of its own
-to run. What the Python `peerdup` gives a user (shares by name, `status`
-and `watch`, a top-bar extension) is the measure for this one, and mostly
-isn't here yet: see "Scope" in [`ROADMAP.md`](ROADMAP.md).
+The two don't work together: identities, protocol and data all differ.
+This one makes different design calls (iroh-blobs instead of libtorrent,
+signed membership through [`p2panda`](https://p2panda.org/) instead of a
+registry, iroh relays instead of a relay of its own), so there is no
+server to run. What the Python `peerdup` gives a user is the measure for
+this one. Findings about p2panda and iroh live in
+[`INTEGRATION_NOTES.md`](INTEGRATION_NOTES.md).
 
 A share is for your own machines and people you trust: members are
 trusted until they are revoked or leave ([`SECURITY.md`](SECURITY.md)).
 
 ## Status
 
-Implementation phases follow [`ROADMAP.md`](ROADMAP.md). At time of
-writing:
+No release yet. The plan to the first one, 0.1.0, is in
+[`ROADMAP.md`](ROADMAP.md), "Current work: 0.1.0".
 
-| Phase | Status |
+| Area | Status |
 |---|---|
-| 1. Foundation (Hello-World transfer) | ✅ Done |
-| 2. Persistent state & daemon | ✅ Done |
-| 3. Multi-master sync (watcher, vector clocks, LWW, orphan deletion, conflict copies) | ⚠️ Partial: tested on one host; concurrent edits keep the losing side as a conflict copy |
-| 4. Encryption at rest (file-level, KeyRing with epoch tagging, key rotation) | ✅ Contents and names encrypted on the wire |
-| 5a. Invite/join via copy-paste tickets | ✅ Done |
-| 5b. Peer activity listing (`share peers`) | ✅ Done |
-| 5c. `p2panda-auth` group CRDT integration | ✅ Done |
-| 5d. Auto key rotation on revocation | ✅ Done; new versions under pre-revocation keys are refused and the current version is re-encrypted |
-| 5e. 4-peer revocation e2e test | ✅ Done |
-| Members leave on their own (`leave`, an Owner rotates the key) | ✅ Done: `tests/e2e-leave.sh` |
-| Idle-member timeout (`--idle-timeout`, `share-set`, `share-prune`) | ⚠️ In review (PR #27): `tests/e2e-idle.sh` |
-| Write permission enforced on sync announces (readers, revoked members) | ✅ Done (signed announces) |
-| 7. D-Bus IPC surface | ⚠️ Partial: CLI talks to the daemon over `io.github.theronconrey.Peerdup1`, which sends signals and ships its interface file; no stability policy yet |
-| 6a. Transport: iroh-blobs over iroh | ✅ Done (spike checks open) |
-| 6. Only members can connect (replaces the BitTorrent admission gate) | ✅ Done: a revoked member's open connections are closed, and blobs are served per share |
-| 7.5. Sync across networks | ⚠️ In progress: works via relays; conflict copies and random share topics done |
+| Sync (watcher, vector clocks, conflict copies) | ✅ Works across networks in CI (containers, through a relay); tests on real networks are part of 0.1.0 |
+| Encryption | ✅ Contents and names encrypted end to end; the key rotates on revoke and leave |
+| Membership | ✅ Invites, revoke, leave, idle timeout; only members can connect, and blobs are served per share |
+| CLI | ✅ Shares by name, `status`, `watch`, pause and resume, a four-command quick start |
+| D-Bus interface | ✅ Methods, signals and the interface file; no stability policy yet |
+| Desktop app (`peerdup-gtk`) | ⚠️ Builds, packages and starts; the live share list is in review; paused until after 0.1.0 |
+| On-disk and wire formats | ❌ Not versioned everywhere, and `bincode` still defines them; replaced before 0.1.0 |
+| Packages | ⚠️ The RPM builds in Copr for Fedora 44, 45 and rawhide; nothing is published until 0.1.0 |
 
 Detailed design notes, including non-obvious gotchas about iroh and
 p2panda, live in [`INTEGRATION_NOTES.md`](INTEGRATION_NOTES.md). Read it
@@ -65,11 +50,12 @@ in particular saves an hour of unnecessary fixing.
 ## Install
 
 On Fedora, from the
-[theronconrey/peerdup](https://copr.fedorainfracloud.org/coprs/theronconrey/peerdup/)
-Copr project (the same place as tamarack):
+[theron/peerdup](https://copr.fedorainfracloud.org/coprs/theron/peerdup/)
+Copr project. It stays empty until 0.1.0 is released; until then, build
+from source (below).
 
 ```bash
-sudo dnf copr enable theronconrey/peerdup
+sudo dnf copr enable theron/peerdup
 sudo dnf install rust-peerdup
 ```
 
