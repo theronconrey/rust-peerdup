@@ -11,8 +11,8 @@ pub fn resolve(override_path: Option<PathBuf>) -> Result<PathBuf> {
     // implementations don't share `~/.local/share/peerdup/` and corrupt
     // each other's identity.key / daemon.lock if both are ever installed
     // on the same machine. On Linux this resolves to
-    // `~/.local/share/rust-peerdup/`.
-    let pd = ProjectDirs::from("", "rust-peerdup", "rust-peerdup")
+    // `~/.local/share/peerdup/`.
+    let pd = ProjectDirs::from("", "peerdup", "peerdup")
         .ok_or_else(|| anyhow!("could not resolve platform project dirs"))?;
     Ok(pd.data_dir().to_path_buf())
 }
@@ -64,7 +64,7 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("rust-peerdup-test-{}-{}", name, std::process::id()));
+            std::env::temp_dir().join(format!("peerdup-test-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

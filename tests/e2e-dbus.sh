@@ -9,9 +9,9 @@
 #
 #   1. Without any prior daemon, `io.github.theronconrey.Peerdup1` is NOT yet a name
 #      the bus has seen.
-#   2. Calling `rust-peerdup whoami` succeeds, and after the call the bus
+#   2. Calling `peerdup whoami` succeeds, and after the call the bus
 #      has activated the daemon — its name appears on `busctl --user list`
-#      and a `rust-peerdup ... serve` process is alive.
+#      and a `peerdup ... serve` process is alive.
 #   3. `busctl --user introspect` exposes the methods.
 #   4. `share-add` / `share-list` round-trip works via D-Bus.
 #   5. Stopping the daemon and re-calling `share-list` re-activates it
@@ -37,7 +37,7 @@ DBUS_DIR="${SCRATCH}/dbus-1/services"
 DBUS_NAME="io.github.theronconrey.Peerdup1"
 TOPIC="dbus-e2e-${RUN_ID}"
 
-BIN="${REPO_ROOT}/target/release/rust-peerdup"
+BIN="${REPO_ROOT}/target/release/peerdup"
 
 ok()   { printf '\033[1;32m  ok\033[0m %s\n' "$*"; }
 info() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -48,7 +48,7 @@ cleanup() {
     # Best-effort: stop the activated daemon if it's still around. We
     # identify it by its data-dir path on the cmdline so we don't kill
     # the user's real daemon.
-    if pids=$(pgrep -f "rust-peerdup.*${DATA_DIR}" 2>/dev/null); then
+    if pids=$(pgrep -f "peerdup.*${DATA_DIR}" 2>/dev/null); then
         echo "$pids" | xargs -r kill -TERM 2>/dev/null
         sleep 1
         echo "$pids" | xargs -r kill -KILL 2>/dev/null
@@ -125,7 +125,7 @@ ok "pre-test: ${DBUS_NAME} is not currently active"
 
 # ── 2. Whoami should auto-activate the daemon ────────────────────────────────
 
-info "Calling 'rust-peerdup whoami' (should auto-activate)..."
+info "Calling 'peerdup whoami' (should auto-activate)..."
 WHOAMI_OUT=$("$BIN" whoami 2>&1) || fail "whoami failed: $WHOAMI_OUT"
 [ "${#WHOAMI_OUT}" -eq 64 ] || fail "whoami output was not 64 hex chars: '$WHOAMI_OUT'"
 ok "whoami returned: $WHOAMI_OUT"
@@ -137,8 +137,8 @@ if ! busctl --user list 2>/dev/null | awk '{print $1}' | grep -qx "${DBUS_NAME}"
 fi
 ok "${DBUS_NAME} is now active on the bus"
 
-if ! pgrep -f "rust-peerdup.*${DATA_DIR}" >/dev/null 2>&1; then
-    fail "no rust-peerdup serve process found for ${DATA_DIR}"
+if ! pgrep -f "peerdup.*${DATA_DIR}" >/dev/null 2>&1; then
+    fail "no peerdup serve process found for ${DATA_DIR}"
 fi
 ok "daemon process is alive"
 
@@ -177,15 +177,15 @@ ok "share-list shows the new share: $SHARE_ID"
 # ── 5. Stop daemon, share-list re-activates and persists ─────────────────────
 
 info "Stopping the activated daemon..."
-PID=$(pgrep -f "rust-peerdup.*${DATA_DIR}" | head -1)
+PID=$(pgrep -f "peerdup.*${DATA_DIR}" | head -1)
 [ -n "$PID" ] || fail "no PID to kill"
 kill -TERM "$PID"
 # Give it a moment to release the bus name.
 for _ in $(seq 1 10); do
-    if ! pgrep -f "rust-peerdup.*${DATA_DIR}" >/dev/null 2>&1; then break; fi
+    if ! pgrep -f "peerdup.*${DATA_DIR}" >/dev/null 2>&1; then break; fi
     sleep 1
 done
-if pgrep -f "rust-peerdup.*${DATA_DIR}" >/dev/null 2>&1; then
+if pgrep -f "peerdup.*${DATA_DIR}" >/dev/null 2>&1; then
     fail "daemon did not stop after SIGTERM"
 fi
 ok "daemon stopped"
@@ -195,7 +195,7 @@ LIST_OUT2=$("$BIN" share-list)
 echo "$LIST_OUT2" | grep -q "$TOPIC" || { echo "$LIST_OUT2"; fail "after re-activation, share-list lost the share"; }
 ok "re-activated daemon still has the share"
 
-if ! pgrep -f "rust-peerdup.*${DATA_DIR}" >/dev/null 2>&1; then
+if ! pgrep -f "peerdup.*${DATA_DIR}" >/dev/null 2>&1; then
     fail "daemon did not re-activate"
 fi
 ok "daemon re-activated by share-list call"

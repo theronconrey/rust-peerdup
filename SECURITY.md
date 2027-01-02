@@ -1,6 +1,6 @@
 # Security policy
 
-rust-peerdup handles encryption keys and syncs files between machines, so
+peerdup handles encryption keys and syncs files between machines, so
 security reports are welcome and taken seriously.
 
 ## Reporting a vulnerability
@@ -11,7 +11,7 @@ Please don't open a public issue or pull request for a vulnerability.
 
 Include what you can of:
 
-- the version (`rpm -q rust-peerdup`, or the git commit),
+- the version (`rpm -q peerdup`, or the git commit),
 - what an attacker needs (a peer on the share, a revoked member, someone on
   the same machine, someone on the network, someone holding a ticket),
 - what they get, and steps or a proof of concept.
@@ -26,14 +26,14 @@ available.
 
 ## Supported versions
 
-rust-peerdup is pre-1.0. Only the latest release and `main` get security
+peerdup is pre-1.0. Only the latest release and `main` get security
 fixes.
 
 ## Who is trusted
 
 A share is for your own machines and people you trust.
 
-- **Members are trusted** for as long as they are members. rust-peerdup
+- **Members are trusted** for as long as they are members. peerdup
   does not try to protect a share from a member who is still in it: a
   member with write access can change or delete the share's files, and a
   misbehaving member can disrupt sync for the others. The answer to that

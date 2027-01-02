@@ -4304,7 +4304,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rust-peerdup"
+name = "peerdup"
 version = "0.1.0"
 dependencies = [
  "anyhow",

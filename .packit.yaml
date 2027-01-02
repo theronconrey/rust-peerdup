@@ -8,13 +8,13 @@
 # Settings > Integrations > "Packit allowed forge projects".
 # https://packit.dev/docs/guide
 
-specfile_path: rust-peerdup.spec
-upstream_package_name: rust-peerdup
-downstream_package_name: rust-peerdup
+specfile_path: peerdup.spec
+upstream_package_name: peerdup
+downstream_package_name: peerdup
 upstream_tag_template: v{version}
 
 files_to_sync:
-  - rust-peerdup.spec
+  - peerdup.spec
   - .packit.yaml
 
 # The SRPM is made in Copr with network access: packaging/vendor.sh runs

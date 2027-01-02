@@ -6,8 +6,8 @@
 # Usage: packaging/license-tag.py build.log
 # Reads the "# <expression>" lines rpmbuild prints in %build (CI's
 # "Licenses of the vendored crates" step shows them), splits each on
-# top-level AND, lists every term once (MIT first, for rust-peerdup itself),
-# and prints the expression to paste into rust-peerdup.spec.
+# top-level AND, lists every term once (MIT first, for peerdup itself),
+# and prints the expression to paste into peerdup.spec.
 
 import re
 import sys

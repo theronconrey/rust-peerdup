@@ -24,12 +24,12 @@
 #      the lobby, moves to epoch 2's topic, re-encrypts its version under
 #      epoch 2, and A and C accept it. B never gets it.
 #
-# Usage: tests/e2e-revoke.sh [path/to/rust-peerdup]   (default: target/debug)
+# Usage: tests/e2e-revoke.sh [path/to/peerdup]   (default: target/debug)
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${1:-$REPO_ROOT/target/debug/rust-peerdup}"
+BIN="${1:-$REPO_ROOT/target/debug/peerdup}"
 [ -x "$BIN" ] || { echo "no binary at $BIN" >&2; exit 1; }
 
 SCRATCH="$(mktemp -d /tmp/peerdup-e2e-revoke.XXXXXX)"
@@ -87,7 +87,7 @@ never() {
 has() { grep -q "$2" "$(root "$1")/$3" 2>/dev/null; }
 exists() { test -e "$(root "$1")/$2"; }
 
-export RUST_LOG="${RUST_LOG:-rust_peerdup=info}"
+export RUST_LOG="${RUST_LOG:-peerdup=info}"
 
 info "A creates a share and invites B and D (writers) and C (reader)"
 mkdir -p "$(root a)" "$(root b)" "$(root c)" "$(root d)"

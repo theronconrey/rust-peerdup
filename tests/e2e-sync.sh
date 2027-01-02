@@ -20,14 +20,14 @@
 #      B starts. Both converge with the winning edit in same.txt and
 #      exactly one conflict copy holding the other.
 #
-# Usage: tests/e2e-sync.sh [path/to/rust-peerdup]   (default: target/debug)
+# Usage: tests/e2e-sync.sh [path/to/peerdup]   (default: target/debug)
 # Peers find each other on the local network (mDNS), so this runs on one
 # host or in one container.
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${1:-$REPO_ROOT/target/debug/rust-peerdup}"
+BIN="${1:-$REPO_ROOT/target/debug/peerdup}"
 [ -x "$BIN" ] || { echo "no binary at $BIN" >&2; exit 1; }
 
 SCRATCH="$(mktemp -d /tmp/peerdup-e2e-sync.XXXXXX)"
@@ -82,7 +82,7 @@ within() {
 count() { grep -c "$1" "$2" || true; }
 more_than() { [ "$(count "$1" "$2")" -gt "$3" ]; }
 
-export RUST_LOG="${RUST_LOG:-rust_peerdup=debug}"
+export RUST_LOG="${RUST_LOG:-peerdup=debug}"
 
 info "Setting up peers"
 mkdir -p "$ROOT_A/docs" "$ROOT_B"
@@ -114,8 +114,8 @@ rm -f "$SCRATCH/ticket"
 # test no longer runs what it shows.
 README="$(dirname "$0")/../README.md"
 if [ -f "$README" ]; then
-    for shown in 'rust-peerdup whoami' 'rust-peerdup add mydemo ~/Sync/mydemo' \
-        'rust-peerdup invite mydemo <KEY-FROM-B>' 'rust-peerdup join ~/Sync/mydemo'; do
+    for shown in 'peerdup whoami' 'peerdup add mydemo ~/Sync/mydemo' \
+        'peerdup invite mydemo <KEY-FROM-B>' 'peerdup join ~/Sync/mydemo'; do
         grep -qxF "$shown" "$README" || fail "the README's quick start no longer has: $shown"
     done
 fi

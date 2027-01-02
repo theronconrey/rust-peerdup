@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: MIT -->
-<!-- The daemon's D-Bus interface. Made with `rust-peerdup dbus-interface`;
+<!-- The daemon's D-Bus interface. Made with `peerdup dbus-interface`;
      don't edit it by hand: tests/e2e-isolation.sh compares it with what a
      running daemon answers. -->
 <!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"

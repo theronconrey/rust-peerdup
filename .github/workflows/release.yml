@@ -25,7 +25,7 @@ jobs:
 
       - name: Tag, spec and Cargo.toml agree on the version
         run: |
-          spec=$(rpmspec -q --srpm --qf '%{version}' rust-peerdup.spec)
+          spec=$(rpmspec -q --srpm --qf '%{version}' peerdup.spec)
           test "v$spec" = "$GITHUB_REF_NAME"
 
       - name: Make and attach the vendor tarball
@@ -35,5 +35,5 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           mkdir out
           packaging/vendor.sh out
-          gh release upload "$GITHUB_REF_NAME" out/rust-peerdup-*-vendor.tar.xz \
+          gh release upload "$GITHUB_REF_NAME" out/peerdup-*-vendor.tar.xz \
             --repo "$GITHUB_REPOSITORY" --clobber

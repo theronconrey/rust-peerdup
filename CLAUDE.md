@@ -9,7 +9,7 @@ All code, packaging and unit-file changes must follow Fedora best practices
 as written in [`CONTRIBUTING.md`](CONTRIBUTING.md). Read it before making
 changes, and treat its rules as requirements, not suggestions. In short:
 
-- The RPM (`rust-peerdup.spec`) is how this ships, to the
+- The RPM (`peerdup.spec`) is how this ships, to the
   `theron/peerdup` Copr project. A change that breaks the RPM build,
   rpmlint or the smoke test in `.github/workflows/fedora.yml` is not done.
 - Crates are vendored as a documented exception (CONTRIBUTING.md, section
@@ -34,11 +34,12 @@ Attribution:
 
 ## What this is
 
-`rust-peerdup` is a Rust implementation of the peerdup folder-sync daemon,
-built on `p2panda` (gossip, identity) and `iroh-blobs` over iroh (transfer).
-It is a parallel implementation to the Python `peerdup` repo — both follow
-the same [`ROADMAP.md`](ROADMAP.md) but make different technology choices.
-See [`README.md`](README.md) for the user-facing rationale.
+`peerdup` is a folder-sync daemon in Rust, built on `p2panda` (gossip,
+identity) and `iroh-blobs` over iroh (transfer). It was called
+rust-peerdup until January 2027 and replaces the Python `peerdup`, which
+is frozen and gets no more work (README.md). The key and topic
+derivation contexts in `share.rs` and `topics.rs` keep the old name on
+purpose: they are part of the format.
 
 ## Scope: members are trusted
 
@@ -213,7 +214,7 @@ go directly off `runtime.data_dir` from disk.
 `dbus-1/io.github.theronconrey.Peerdup1.xml` is the daemon's D-Bus
 interface as introspection XML, installed in
 `/usr/share/dbus-1/interfaces`. It is made, never written:
-`rust-peerdup dbus-interface > dbus-1/io.github.theronconrey.Peerdup1.xml`
+`peerdup dbus-interface > dbus-1/io.github.theronconrey.Peerdup1.xml`
 against a running daemon, and `tests/e2e-isolation.sh` fails when the
 file differs from what the daemon answers. The doc comments on the
 methods and signals in `src/ipc.rs` are part of it, so a change to a
@@ -252,7 +253,7 @@ owner decides otherwise: don't shorten more of them piecemeal.
 
 ### The desktop app is a D-Bus client and nothing else
 `peerdup-gtk` (`ui/`, built only with the `gtk` feature, shipped in the
-`rust-peerdup-gtk` subpackage) talks to the daemon through
+`peerdup-gtk` subpackage) talks to the daemon through
 `io.github.theronconrey.Peerdup1` with GLib's own D-Bus (`gio`), on
 GTK's main loop: no zbus and no tokio in it. Don't `mod` or `#[path]`
 anything from `src/` into it, and don't read the daemon's files from it;
@@ -266,7 +267,7 @@ that the app starts and quits, never that a window looks right (the
 owner looks: ROADMAP.md, U6).
 
 ### What a person is told about a share
-`rust-peerdup status` and D-Bus `Status` (`daemon/status.rs`). The state
+`peerdup status` and D-Bus `Status` (`daemon/status.rs`). The state
 is one of `synced`, `syncing`, `waiting for a key`, `paused`, or
 `problem` for a share that isn't running; the strings are part of the
 interface, so don't reword them. `sync_state`
@@ -283,7 +284,7 @@ sends a `ShareEvent` for each difference: its state word, its members,
 and the conflict copies in its version. Events go into a broadcast
 channel (`DaemonRuntime::events`); `ipc::send_signals` turns them into
 the D-Bus signals `ShareStateChanged`, `MemberChanged` and `Conflict`,
-and `rust-peerdup watch` prints those. Something new to tell is a new
+and `peerdup watch` prints those. Something new to tell is a new
 comparison in `tell` and a new signal, never a send from inside a
 handler: that is what keeps one change from being told twice or not at
 all. Nobody may be listening (no session bus), so a send's result is
@@ -320,7 +321,7 @@ cargo clippy --all-targets --features gtk -- -D warnings   # the desktop app too
 End-to-end test (two daemons on one machine; CI runs it against the RPM):
 
 ```bash
-tests/e2e-sync.sh target/debug/rust-peerdup
+tests/e2e-sync.sh target/debug/peerdup
 ```
 
 The same by hand:
@@ -334,15 +335,15 @@ rm -rf $PEER_A $PEER_B $ROOT_A $ROOT_B
 mkdir -p $ROOT_A
 echo "hello" > $ROOT_A/test.txt
 
-./target/debug/rust-peerdup --data-dir $PEER_A add demo $ROOT_A
+./target/debug/peerdup --data-dir $PEER_A add demo $ROOT_A
 
-./target/debug/rust-peerdup --data-dir $PEER_A \
-    invite demo "$(./target/debug/rust-peerdup --data-dir $PEER_B whoami)" \
-    | ./target/debug/rust-peerdup --data-dir $PEER_B join $ROOT_B
+./target/debug/peerdup --data-dir $PEER_A \
+    invite demo "$(./target/debug/peerdup --data-dir $PEER_B whoami)" \
+    | ./target/debug/peerdup --data-dir $PEER_B join $ROOT_B
 
 # Run each in a separate terminal (or via & + wait):
-./target/debug/rust-peerdup --data-dir $PEER_A serve --no-dbus &
-./target/debug/rust-peerdup --data-dir $PEER_B serve --no-dbus &
+./target/debug/peerdup --data-dir $PEER_A serve --no-dbus &
+./target/debug/peerdup --data-dir $PEER_B serve --no-dbus &
 
 sleep 5 && diff -r $ROOT_A $ROOT_B --exclude=.peerdup
 ```
@@ -350,14 +351,14 @@ sleep 5 && diff -r $ROOT_A $ROOT_B --exclude=.peerdup
 ## Logging
 
 `RUST_LOG` env var controls verbosity. The default filter is
-`rust_peerdup=info`. Useful settings:
+`peerdup=info`. Useful settings:
 
-- `RUST_LOG=rust_peerdup=info` — peerdup events only (the default)
-- `RUST_LOG=rust_peerdup=info,iroh_blobs=info` — peerdup + transfer progress
-- `RUST_LOG=rust_peerdup=debug` — verbose per-share announce/poll detail
+- `RUST_LOG=peerdup=info` — peerdup events only (the default)
+- `RUST_LOG=peerdup=info,iroh_blobs=info` — peerdup + transfer progress
+- `RUST_LOG=peerdup=debug` — verbose per-share announce/poll detail
 
-The crate's tracing target is `rust_peerdup` (with underscore — Cargo
-package name `rust-peerdup` becomes module `rust_peerdup`).
+The crate's tracing target is `peerdup`, the crate's name (it was
+`rust_peerdup` before the rename to peerdup).
 
 ## Commit style
 

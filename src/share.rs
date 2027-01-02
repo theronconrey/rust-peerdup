@@ -480,10 +480,8 @@ mod tests {
     #[test]
     fn share_json_is_private() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "rust-peerdup-sharejson-{:016x}",
-            rand::random::<u64>()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("peerdup-sharejson-{:016x}", rand::random::<u64>()));
         let cfg = ShareConfig::create("p".into(), dir.join("root"), ShareRole::Sync).unwrap();
         cfg.save(&dir).unwrap();
         let path = data_dir::shares_dir(&dir).join(&cfg.id).join("share.json");
@@ -529,7 +527,7 @@ mod tests {
 
     #[test]
     fn remove_refuses_invalid_ids() {
-        let dir = std::env::temp_dir().join(format!("rust-peerdup-share-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peerdup-share-{}", std::process::id()));
         let err = remove(&dir, "../outside").unwrap_err().to_string();
         assert!(err.contains("invalid share id"), "{err}");
     }

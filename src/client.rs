@@ -34,7 +34,7 @@ impl DaemonClient {
             anyhow!(
                 "no D-Bus session bus available ({e}). Are you running outside a \
                  desktop session? On a server, wrap commands in `dbus-run-session` \
-                 or run the daemon with `rust-peerdup serve --no-dbus`."
+                 or run the daemon with `peerdup serve --no-dbus`."
             )
         })?;
         let proxy = zbus::Proxy::new(&conn, BUS_NAME, OBJECT_PATH, BUS_NAME)
@@ -44,7 +44,7 @@ impl DaemonClient {
     }
 
     /// The daemon's interface as the introspection file that ships with
-    /// it (`interface_file`): what `rust-peerdup dbus-interface` prints.
+    /// it (`interface_file`): what `peerdup dbus-interface` prints.
     pub async fn interface_file(&self) -> Result<String> {
         let xml = self
             .proxy
@@ -225,7 +225,7 @@ impl DaemonClient {
 
 /// What every introspection file starts with.
 const INTERFACE_FILE_HEAD: &str = "<!-- SPDX-License-Identifier: MIT -->
-<!-- The daemon's D-Bus interface. Made with `rust-peerdup dbus-interface`;
+<!-- The daemon's D-Bus interface. Made with `peerdup dbus-interface`;
      don't edit it by hand: tests/e2e-isolation.sh compares it with what a
      running daemon answers. -->
 <!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"
@@ -351,15 +351,15 @@ fn map_call_err(e: zbus::Error) -> anyhow::Error {
     if let zbus::Error::FDO(boxed) = &e {
         if let zbus::fdo::Error::ServiceUnknown(_) = boxed.as_ref() {
             return anyhow!(
-                "rust-peerdup daemon is not registered with the session bus. \
+                "peerdup daemon is not registered with the session bus. \
                  Run ./install.sh to set up D-Bus activation, or start the \
-                 daemon manually with `rust-peerdup serve --bt-port 41000`."
+                 daemon manually with `peerdup serve --bt-port 41000`."
             );
         }
         if let zbus::fdo::Error::SpawnFailed(msg) = boxed.as_ref() {
             return anyhow!(
-                "session bus tried to activate rust-peerdup but the unit \
-                 failed: {msg}. Check `journalctl --user -u rust-peerdup -n 50`."
+                "session bus tried to activate peerdup but the unit \
+                 failed: {msg}. Check `journalctl --user -u peerdup -n 50`."
             );
         }
     }

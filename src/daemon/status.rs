@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! What a person is told about a share (`rust-peerdup status`, D-Bus
+//! What a person is told about a share (`peerdup status`, D-Bus
 //! `Status`): its state in a word, how many of the other members are
 //! online, and when its files last changed.
 
@@ -93,7 +93,7 @@ pub(super) fn others_online(
 
 /// Something a person watching a share would want to hear about: the
 /// D-Bus signals `ShareStateChanged`, `MemberChanged` and `Conflict`, and
-/// `rust-peerdup watch`. `id` and `name` say which share.
+/// `peerdup watch`. `id` and `name` say which share.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShareEvent {
     /// The share's state in a word changed. Also sent when it starts.

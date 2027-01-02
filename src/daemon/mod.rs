@@ -357,7 +357,9 @@ pub async fn serve(
     let no_shares_at_start = configs.is_empty() && tombstone::load_all(&data_dir).is_empty();
     let rt = Arc::new(start_runtime(data_dir, identity, relays).await?);
     if no_shares_at_start {
-        tracing::warn!("no shares configured; daemon will idle. Add some with `rust-peerdup add` (or via D-Bus).");
+        tracing::warn!(
+            "no shares configured; daemon will idle. Add some with `peerdup add` (or via D-Bus)."
+        );
     }
 
     {

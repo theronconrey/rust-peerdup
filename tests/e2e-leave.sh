@@ -21,12 +21,12 @@
 #   5. Neither leaver gets anything new.
 #   6. The only Owner can't leave.
 #
-# Usage: tests/e2e-leave.sh [path/to/rust-peerdup]   (default: target/debug)
+# Usage: tests/e2e-leave.sh [path/to/peerdup]   (default: target/debug)
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${1:-$REPO_ROOT/target/debug/rust-peerdup}"
+BIN="${1:-$REPO_ROOT/target/debug/peerdup}"
 [ -x "$BIN" ] || { echo "no binary at $BIN" >&2; exit 1; }
 
 SCRATCH="$(mktemp -d /tmp/peerdup-e2e-leave.XXXXXX)"
@@ -97,7 +97,7 @@ tomb_gone() { ! tombstone "$1"; }
 listed_leaving() { pd "$1" share-list | grep " $share " | grep -q "leaving (waiting to reach a member)"; }
 dropped() { local m; m="$(pd "$1" share-members "$share")" && ! grep -q "$2" <<<"$m"; }
 
-export RUST_LOG="${RUST_LOG:-rust_peerdup=info}"
+export RUST_LOG="${RUST_LOG:-peerdup=info}"
 
 info "A creates a share and invites B (writer), C and D (readers)"
 mkdir -p "$(root a)" "$(root b)" "$(root c)" "$(root d)" "$(root b2)"

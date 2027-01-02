@@ -26,12 +26,12 @@
 #      gets no gossip after that: A's next edit to X never reaches B, and
 #      B logs no announce for it.
 #
-# Needs dbus-daemon. Usage: tests/e2e-isolation.sh [path/to/rust-peerdup]
+# Needs dbus-daemon. Usage: tests/e2e-isolation.sh [path/to/peerdup]
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${1:-$REPO_ROOT/target/debug/rust-peerdup}"
+BIN="${1:-$REPO_ROOT/target/debug/peerdup}"
 [ -x "$BIN" ] || { echo "no binary at $BIN" >&2; exit 1; }
 command -v dbus-daemon >/dev/null 2>&1 \
     || { echo "dbus-daemon is required (dnf install dbus-daemon)" >&2; exit 1; }
@@ -69,7 +69,7 @@ viabus() { DBUS_SESSION_BUS_ADDRESS="$BUS" "$BIN" "$@"; }
 start() { pd "$1" serve --no-dbus >>"$SCRATCH/$1.log" 2>&1 & PID[$1]=$!; }
 start_a() {
     DBUS_SESSION_BUS_ADDRESS="$BUS" \
-        RUST_LOG="rust_peerdup=info,p2panda_net::iroh_endpoint::authoriser=warn" \
+        RUST_LOG="peerdup=info,p2panda_net::iroh_endpoint::authoriser=warn" \
         "$BIN" --data-dir "$(data a)" serve >>"$SCRATCH/a.log" 2>&1 &
     PID[a]=$!
 }
@@ -105,7 +105,7 @@ plain() { sed -e 's/\x1b\[[0-9;]*m//g' "$SCRATCH/$1.log" 2>/dev/null; }
 lines() { plain "$1" | grep -F -- "$2" | grep -F -- "$3" || true; }
 count() { lines "$@" | grep -c . || true; }
 
-export RUST_LOG="${RUST_LOG:-rust_peerdup=info}"
+export RUST_LOG="${RUST_LOG:-peerdup=info}"
 
 info "A private session bus for A"
 cat >"$SCRATCH/bus.conf" <<EOF
@@ -160,7 +160,7 @@ ok "share.json (it holds the topic secret) is 0600"
 start_a; start b; start c
 wait_for "A registers on its session bus" grep -q "registered on session bus" "$SCRATCH/a.log"
 # The interface file that ships is what this daemon answers. To update it:
-# rust-peerdup dbus-interface > dbus-1/io.github.theronconrey.Peerdup1.xml
+# peerdup dbus-interface > dbus-1/io.github.theronconrey.Peerdup1.xml
 viabus dbus-interface >"$SCRATCH/interface.xml" || fail "dbus-interface failed"
 SHIPPED="$(dirname "$0")/../dbus-1/io.github.theronconrey.Peerdup1.xml"
 if [ -f "$SHIPPED" ]; then

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 #
-# rust-peerdup installer, for development builds. On Fedora, install the RPM
+# peerdup installer, for development builds. On Fedora, install the RPM
 # from Copr instead (README.md, "Install").
 #
-# Builds the release binary, installs it to ~/.local/bin/rust-peerdup, and
-# drops a systemd user unit at ~/.config/systemd/user/rust-peerdup.service
-# so the daemon can be started with `systemctl --user start rust-peerdup`.
+# Builds the release binary, installs it to ~/.local/bin/peerdup, and
+# drops a systemd user unit at ~/.config/systemd/user/peerdup.service
+# so the daemon can be started with `systemctl --user start peerdup`.
 #
 # Run from the repo root:
 #   ./install.sh
@@ -19,8 +19,8 @@ REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 BIN_DIR="$HOME/.local/bin"
 UNIT_DIR="$HOME/.config/systemd/user"
 DBUS_DIR="$HOME/.local/share/dbus-1/services"
-BIN_NAME="rust-peerdup"
-UNIT_NAME="rust-peerdup.service"
+BIN_NAME="peerdup"
+UNIT_NAME="peerdup.service"
 DBUS_SERVICE_NAME="io.github.theronconrey.Peerdup1.service"
 OLD_DBUS_SERVICE_NAME="org.peerdup.Daemon1.service"
 
@@ -31,7 +31,7 @@ die()   { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 # ── prerequisite checks ───────────────────────────────────────────────────────
 
-[ -f "$REPO_ROOT/Cargo.toml" ] || die "must run from the rust-peerdup repo root (no Cargo.toml here)"
+[ -f "$REPO_ROOT/Cargo.toml" ] || die "must run from the peerdup repo root (no Cargo.toml here)"
 [ -f "$REPO_ROOT/systemd/$UNIT_NAME" ] || die "missing $REPO_ROOT/systemd/$UNIT_NAME"
 [ -f "$REPO_ROOT/dbus-1/$DBUS_SERVICE_NAME" ] || die "missing $REPO_ROOT/dbus-1/$DBUS_SERVICE_NAME"
 
@@ -96,7 +96,7 @@ fi
 
 cat <<EOF
 
-$(printf '\033[1;32mrust-peerdup installed.\033[0m')
+$(printf '\033[1;32mpeerdup installed.\033[0m')
 
 Quick reference:
 
@@ -126,9 +126,9 @@ any CLI subcommand will auto-start the daemon if it isn't already running.
       busctl --user introspect io.github.theronconrey.Peerdup1 /io/github/theronconrey/Peerdup1
 
 You can still enable the systemd unit so the daemon starts on login:
-      systemctl --user enable --now rust-peerdup
-      journalctl --user -u rust-peerdup -f    # follow logs
-      systemctl --user stop rust-peerdup      # stop
+      systemctl --user enable --now peerdup
+      journalctl --user -u peerdup -f    # follow logs
+      systemctl --user stop peerdup      # stop
 
   Or run it in the foreground for testing:
       $BIN_NAME serve --bt-port 41000

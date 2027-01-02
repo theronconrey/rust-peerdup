@@ -14,9 +14,9 @@
       the members of a share hold.
     </p>
     <p>
-      This is the window for the rust-peerdup daemon. This version shows
+      This is the window for the peerdup daemon. This version shows
       whether the daemon is running; shares are managed with the
-      rust-peerdup command.
+      peerdup command.
     </p>
   </description>
   <developer id="io.github.theronconrey">
