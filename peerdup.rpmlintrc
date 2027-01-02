@@ -2,7 +2,7 @@
 #
 # rpmlint filters. Each one needs a reason (CONTRIBUTING.md, section 3).
 
-# Names of the projects rust-peerdup is built on (libadwaita: the desktop
+# Names of the projects peerdup is built on (libadwaita: the desktop
 # app's toolkit, in the gtk subpackage's description); the spell checker
 # doesn't know them.
 addFilter(r"spelling-error .*'(p2panda|iroh|libadwaita)'")

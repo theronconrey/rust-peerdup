@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 #
-# Builds the two RPM sources for rust-peerdup.spec from a git checkout:
+# Builds the two RPM sources for peerdup.spec from a git checkout:
 #
-#   rust-peerdup-<version>.tar.gz         the source, as `git archive` makes it
-#   rust-peerdup-<version>-vendor.tar.xz  the crate dependencies (vendor/)
+#   peerdup-<version>.tar.gz         the source, as `git archive` makes it
+#   peerdup-<version>-vendor.tar.xz  the crate dependencies (vendor/)
 #
 # The vendor tarball is filtered to Linux targets with cargo-vendor-filterer,
 # so it carries no Windows or macOS import libraries or other prebuilt
@@ -25,7 +25,7 @@ set -euo pipefail
 
 repo="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 outdir="$(realpath "${1:-$repo}")"
-name=rust-peerdup
+name=peerdup
 version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -n1)"
 [ -n "$version" ] || { echo "no version in Cargo.toml" >&2; exit 1; }
 

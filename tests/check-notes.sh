@@ -38,7 +38,7 @@ fi
 ALLOW="tests/notes-allow.txt"
 
 # Where a name may legitimately live.
-TREE=(src tests Cargo.toml packaging systemd dbus-1 .github rust-peerdup.spec install.sh uninstall.sh)
+TREE=(src tests Cargo.toml packaging systemd dbus-1 .github peerdup.spec install.sh uninstall.sh)
 EXISTING_TREE=()
 for p in "${TREE[@]}"; do
     [ -e "$p" ] && EXISTING_TREE+=("$p")

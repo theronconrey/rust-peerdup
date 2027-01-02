@@ -16,6 +16,6 @@
 /docs/upstream/
 
 # RPM sources made by packaging/vendor.sh
-/rust-peerdup-*.tar.gz
-/rust-peerdup-*-vendor.tar.xz
+/peerdup-*.tar.gz
+/peerdup-*-vendor.tar.xz
 /build.log

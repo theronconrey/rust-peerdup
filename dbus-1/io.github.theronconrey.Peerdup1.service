@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 #
 # Session-bus activation: the first call to io.github.theronconrey.Peerdup1 starts the
-# rust-peerdup user unit.
+# peerdup user unit.
 [D-BUS Service]
 Name=io.github.theronconrey.Peerdup1
 Exec=/usr/bin/false
-SystemdService=rust-peerdup.service
+SystemdService=peerdup.service

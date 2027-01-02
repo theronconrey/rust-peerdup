@@ -74,7 +74,7 @@ R2 and R3 may change names, the wire format and tickets: that is what
 they are for, and each lists its decisions first. What membership and
 key rotation do stays out of bounds.
 
-### R1. The documents say what is true
+### R1. The documents say what is true (done)
 
 *A user gets:* a README, ROADMAP and CLAUDE.md that describe today's
 state and this plan; `.packit.yaml` and the install commands pointing at
@@ -86,23 +86,27 @@ Package and subpackage (`peerdup`, `peerdup-gtk`), the command, the
 systemd unit, the data directory, the man page and the GitHub
 repository. The crate and the tracing target follow.
 
-*Owner decides, first:* three collisions with the Python peerdup, which
-its users still have installed while they move.
+*Decided (Jan 2, 2027):* three collisions with the Python peerdup are
+left to the migration guide, with no code for them. The owner knows of no
+installs beyond his own, which are cleared.
 
 1. The command: the Python one is `peerdup` in `~/.local/bin`, ahead of
-   `/usr/bin` on most `PATH`s. Recommended: the migration guide
-   uninstalls it first, and the new `peerdup` prints a warning when it
-   finds the Python one's files.
-2. The data directory: both would be `~/.local/share/peerdup`, which the
-   Python uninstaller offers to delete. Recommended: keep the Rust one
-   apart (`~/.local/share/peerdup/rust`, or a new name) until the Python
-   one is archived.
-3. The repository name: the Python repository is renamed first (for
-   example `peerdup-python`), then this one becomes `peerdup`. The Python
-   installer is run as `curl …/peerdup/main/install.sh | sh`; after the
-   rename that URL reaches this repository's `install.sh`, which builds
-   from source. Recommended: `install.sh` refuses to run, and points to
-   the guide, when it finds a Python peerdup install.
+   `/usr/bin` on most `PATH`s. Nothing checks for it; the guide says to
+   uninstall it first.
+2. The data directory is `~/.local/share/peerdup`, the same as the Python
+   one's, whose uninstaller offers to delete it and whose key file has the
+   same name. The guide says to uninstall the Python one, without keeping
+   its data, first.
+3. The repository name: the Python repository is renamed first (to
+   `peerdup-python`), then this one becomes `peerdup`. The Python
+   installer's `curl …/peerdup/main/install.sh | sh` then reaches this
+   repository's `install.sh`, which builds from source; it gets no guard.
+
+*Done in code:* the package and subpackage, the command, the unit, the
+man page, the data directory, the crate and its tracing target. The key
+and topic derivation contexts keep the old name (INTEGRATION_NOTES,
+"Share identity and topics"). The GitHub repository and the links to it
+follow once the owner renames it.
 
 The Copr project's "Packit allowed forge projects" lists both names
 already; the Packit app follows a renamed repository by itself.
@@ -226,7 +230,7 @@ interface. Recommended: the five above.
 ### U3. `watch` and the D-Bus signals (done)
 
 The introspection XML came as a pull request of its own, with
-`rust-peerdup dbus-interface` to make it and a test that it is what the
+`peerdup dbus-interface` to make it and a test that it is what the
 daemon answers. What is built differs from the text below in two ways. A share's loop tells what
 changed at the end of every pass (`ShareLoop::tell`), so the "snapshot"
 is only what it last told. And a conflict copy is recognized by its name
@@ -936,8 +940,8 @@ weekly upkeep check. See `CONTRIBUTING.md`.
 - Settle the final package name before units, the bus name, the data
   directory and the firewalld service lock in. *Decided Jan 1, 2027: the
   name is peerdup, changed before 0.1.0 (R2).* `rust-` is Fedora's prefix
-  for crate library packages, and a reviewer will question an application
-  named `rust-peerdup`.
+  for crate library packages, and a reviewer would have questioned an
+  application named `rust-peerdup`.
 - Ask the Fedora Rust SIG about packaging the p2panda, iroh/n0 and librqbit
   crate stacks as `rust-*` packages. iroh is pre-1.0 and ships breaking
   releases every few weeks; that churn is the main obstacle. Contribute
@@ -963,10 +967,10 @@ platform-appropriate location:
 ```rust
 use directories::ProjectDirs;
 
-let dirs = ProjectDirs::from("", "rust-peerdup", "rust-peerdup")
+let dirs = ProjectDirs::from("", "peerdup", "peerdup")
     .ok_or_else(|| anyhow!("can't resolve project dirs"))?;
-let data_dir = dirs.data_dir();   // ~/.local/share/rust-peerdup on Linux
-let config_dir = dirs.config_dir(); // ~/.config/rust-peerdup on Linux
+let data_dir = dirs.data_dir();   // ~/.local/share/peerdup on Linux
+let config_dir = dirs.config_dir(); // ~/.config/peerdup on Linux
 ```
 
 Allow override via `--data-dir <path>` flag for testing.

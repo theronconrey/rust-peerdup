@@ -19,12 +19,12 @@
 #      hears nothing of X's content from C either.
 #
 # Needs dbus-daemon and a build with --features topic-test-hooks.
-# Usage: tests/e2e-topics.sh [path/to/rust-peerdup]
+# Usage: tests/e2e-topics.sh [path/to/peerdup]
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${1:-$REPO_ROOT/target/debug/rust-peerdup}"
+BIN="${1:-$REPO_ROOT/target/debug/peerdup}"
 [ -x "$BIN" ] || { echo "no binary at $BIN" >&2; exit 1; }
 command -v dbus-daemon >/dev/null 2>&1 \
     || { echo "dbus-daemon is required (dnf install dbus-daemon)" >&2; exit 1; }
@@ -62,7 +62,7 @@ viabus() { DBUS_SESSION_BUS_ADDRESS="$BUS" "$BIN" "$@"; }
 start() { pd "$1" serve --no-dbus >>"$SCRATCH/$1.log" 2>&1 & PID[$1]=$!; }
 start_a() {
     DBUS_SESSION_BUS_ADDRESS="$BUS" \
-        RUST_LOG="rust_peerdup=info,p2panda_net::iroh_endpoint::authoriser=warn" \
+        RUST_LOG="peerdup=info,p2panda_net::iroh_endpoint::authoriser=warn" \
         "$BIN" --data-dir "$(data a)" serve >>"$SCRATCH/a.log" 2>&1 &
     PID[a]=$!
 }
@@ -98,7 +98,7 @@ plain() { sed -e 's/\x1b\[[0-9;]*m//g' "$SCRATCH/$1.log" 2>/dev/null; }
 lines() { plain "$1" | grep -F -- "$2" | grep -F -- "$3" || true; }
 count() { lines "$@" | grep -c . || true; }
 
-export RUST_LOG="${RUST_LOG:-rust_peerdup=info}"
+export RUST_LOG="${RUST_LOG:-peerdup=info}"
 
 info "A private session bus for A"
 cat >"$SCRATCH/bus.conf" <<EOF

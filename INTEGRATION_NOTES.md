@@ -367,6 +367,10 @@ entropy.
 
 Now (`src/share.rs`):
 - `add` makes a `TopicSecret`, 32 bytes from the OS RNG.
+- The key-derivation contexts keep the project's old name (`rust-peerdup
+  2026-11-26 share id v1` and the others): they are part of the format,
+  so renaming the project to peerdup left them as they were. Changing one
+  gives every share a new id or topic.
 - share id = `hex(blake3::derive_key("rust-peerdup 2026-11-26 share id
   v1", secret))[..16]`; gossip topic = `blake3::derive_key("rust-peerdup
   2026-11-26 gossip topic v1", secret)`. blake3's KDF mode with one
@@ -1012,7 +1016,7 @@ rename existing methods.
 `dbus-broker` (or classic `dbus-daemon`) "if anyone calls a method on
 `io.github.theronconrey.Peerdup1` and no one currently owns that name, start the
 process specified in `Exec=` and wait for it to claim the name." We
-delegate to `SystemdService=rust-peerdup.service` so the activation
+delegate to `SystemdService=peerdup.service` so the activation
 goes through the existing systemd user unit (so the unit's
 `Restart=on-failure`, environment vars, and `journalctl --user` story
 all keep working). The bus reads the directory list at startup, not
@@ -1070,7 +1074,7 @@ dependencies of that feature. Three things about that are not obvious:
 - **The daemon's binary doesn't link GTK even when the feature is on.**
   The RPM builds both binaries in one `%cargo_build -f gtk`, so cargo
   passes every dependency to both. rustc only links a crate a binary
-  names, and `src/` names neither, so `rust-peerdup` has no GTK in it and
+  names, and `src/` names neither, so `peerdup` has no GTK in it and
   its package no GTK in its requirements. CI checks both (`ldd`,
   `rpm -qR`). A `use gtk` anywhere under `src/` would break that.
 - **`cargo vendor-filterer` leaves optional dependencies as empty stubs**

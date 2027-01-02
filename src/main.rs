@@ -37,12 +37,12 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
-    name = "rust-peerdup",
+    name = "peerdup",
     version,
-    about = "p2panda + librqbit folder sync"
+    about = "Encrypted peer-to-peer folder sync"
 )]
 struct Cli {
-    /// Override data directory. Default: $XDG_DATA_HOME/rust-peerdup on Linux.
+    /// Override data directory. Default: $XDG_DATA_HOME/peerdup on Linux.
     ///
     /// **Routing semantics (Phase 7):**
     ///
@@ -296,7 +296,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "rust_peerdup=info".into()),
+                .unwrap_or_else(|_| "peerdup=info".into()),
         )
         .init();
 
@@ -655,7 +655,7 @@ fn known_shares_on_disk(data_dir: &std::path::Path) -> Result<Vec<sharename::Kno
 fn lock_for_direct_write(data_dir: &std::path::Path) -> Result<std::fs::File> {
     lock::acquire(&data_dir::lock_path(data_dir)).map_err(|_| {
         anyhow!(
-            "a rust-peerdup daemon is running on {data_dir:?}; run this without --data-dir to go through it, or stop the daemon first"
+            "a peerdup daemon is running on {data_dir:?}; run this without --data-dir to go through it, or stop the daemon first"
         )
     })
 }
@@ -673,7 +673,7 @@ fn add_args(
     match (name_arg, path_arg, name, path) {
         (Some(n), Some(p), None, None) | (None, None, Some(n), Some(p)) => Ok((n, p)),
         _ => Err(anyhow!(
-            "add takes a name and a folder: rust-peerdup add NAME FOLDER"
+            "add takes a name and a folder: peerdup add NAME FOLDER"
         )),
     }
 }
@@ -686,13 +686,13 @@ fn join_args(first: String, path: Option<PathBuf>) -> Result<(String, PathBuf)> 
     match path {
         Some(folder) => Ok((first, folder)),
         None if first == "-" => Err(anyhow!(
-            "join needs the folder: rust-peerdup join FOLDER \
+            "join needs the folder: peerdup join FOLDER \
              (the ticket is read from standard input)"
         )),
         // Someone used to the older spelling who left --path out: don't
         // make a folder named after a ticket and then wait for input.
         None if ticket::Ticket::decode(&first).is_ok() => Err(anyhow!(
-            "that is a ticket, not a folder. Run rust-peerdup join FOLDER \
+            "that is a ticket, not a folder. Run peerdup join FOLDER \
              and give the ticket on standard input, where other local users \
              can't see it"
         )),
@@ -1752,7 +1752,7 @@ mod cli_tests {
             .to_string();
         assert!(err.contains("0 of the 1"), "{err}");
         let cli = Cli::try_parse_from([
-            "rust-peerdup",
+            "peerdup",
             "share-prune",
             "abc",
             "--idle",
@@ -1809,7 +1809,7 @@ mod cli_tests {
         for (short, args) in cases {
             let long = format!("share-{short}");
             let parse = |name: &str| {
-                let mut all = vec!["rust-peerdup", name];
+                let mut all = vec!["peerdup", name];
                 all.extend_from_slice(args);
                 let cli = Cli::try_parse_from(all).unwrap_or_else(|e| panic!("{name}: {e}"));
                 std::mem::discriminant(&cli.cmd)
@@ -1829,7 +1829,7 @@ mod cli_tests {
         use super::{add_args, join_args, Cmd};
         use std::path::PathBuf;
         let add = |args: &[&str]| {
-            let mut all = vec!["rust-peerdup", "share-add"];
+            let mut all = vec!["peerdup", "share-add"];
             all.extend_from_slice(args);
             match Cli::try_parse_from(all)?.cmd {
                 Cmd::ShareAdd {
@@ -1883,7 +1883,7 @@ mod cli_tests {
         }
 
         let join = |args: &[&str]| {
-            let mut all = vec!["rust-peerdup", "share-join"];
+            let mut all = vec!["peerdup", "share-join"];
             all.extend_from_slice(args);
             match Cli::try_parse_from(all).unwrap().cmd {
                 Cmd::ShareJoin { first, path, .. } => join_args(first, path),

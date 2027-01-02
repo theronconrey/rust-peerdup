@@ -1,4 +1,4 @@
-# rust-peerdup
+# peerdup
 
 A folder-sync daemon built on [`p2panda`](https://p2panda.org/) for peer
 discovery and gossip, and [`iroh-blobs`](https://github.com/n0-computer/iroh-blobs)
@@ -6,14 +6,14 @@ over [iroh](https://iroh.computer/) for content transfer. File contents and
 names are encrypted end to end, multi-master, and it runs as a long-lived
 daemon managing multiple shares.
 
-## rust-peerdup and peerdup
+## peerdup in Rust, and the Python peerdup
 
-The original [`peerdup`](https://github.com/theronconrey/peerdup) is a
+The first [`peerdup`](https://github.com/theronconrey/peerdup) is a
 Python project on libtorrent, unchanged since April 2026. It is frozen:
-this repository replaces it, and takes the name peerdup before its first
-release, 0.1.0. The Python repository is archived the day 0.1.0 can be
-installed, with a guide for moving shares over (ROADMAP.md, "Current work:
-0.1.0").
+this Rust rewrite replaces it under the same name (it was called
+rust-peerdup until January 2027), and the Python repository is archived
+the day 0.1.0 can be installed, with a guide for moving shares over
+(ROADMAP.md, "Current work: 0.1.0").
 
 The two don't work together: identities, protocol and data all differ.
 This one makes different design calls (iroh-blobs instead of libtorrent,
@@ -56,13 +56,13 @@ from source (below).
 
 ```bash
 sudo dnf copr enable theron/peerdup
-sudo dnf install rust-peerdup
+sudo dnf install peerdup
 ```
 
 The package ships the binary, a man page, the `systemd --user` unit and the
 D-Bus activation file. Nothing is enabled for you: the first CLI call starts
 the daemon over D-Bus, or enable it at login with
-`systemctl --user enable --now rust-peerdup`.
+`systemctl --user enable --now peerdup`.
 
 No firewall changes are needed. Peers connect out over iroh (QUIC over
 UDP), punch through NATs where they can, and fall back to a relay where
@@ -78,21 +78,21 @@ relays, which are rate-limited and meant for development. To use your own
 (for example a self-hosted `iroh-relay`), or none:
 
 ```bash
-systemctl --user edit rust-peerdup
+systemctl --user edit peerdup
 # [Service]
 # ExecStart=
-# ExecStart=/usr/bin/rust-peerdup serve --relay-url https://relay.example.org
+# ExecStart=/usr/bin/peerdup serve --relay-url https://relay.example.org
 #   (repeat --relay-url for more; --no-relay for none)
 ```
 
 ### From source (development)
 
 The repo ships a shell installer that builds a release binary, drops it
-at `~/.local/bin/rust-peerdup`, and installs a `systemd --user` unit:
+at `~/.local/bin/peerdup`, and installs a `systemd --user` unit:
 
 ```bash
-git clone https://github.com/theronconrey/rust-peerdup
-cd rust-peerdup
+git clone https://github.com/theronconrey/rust-peerdup peerdup
+cd peerdup
 ./install.sh
 ```
 
@@ -106,7 +106,7 @@ Once installed on both machines (call them **A** and **B**):
 Four commands. On B, print its key, which is how A names B in the invite:
 
 ```bash
-rust-peerdup whoami
+peerdup whoami
 ```
 
 On A, make a share from a folder and invite B with that key. The second
@@ -114,8 +114,8 @@ command prints a ticket; send it to B over a channel you trust, since it
 holds the share's keys:
 
 ```bash
-rust-peerdup add mydemo ~/Sync/mydemo
-rust-peerdup invite mydemo <KEY-FROM-B>
+peerdup add mydemo ~/Sync/mydemo
+peerdup invite mydemo <KEY-FROM-B>
 ```
 
 On B, say where the share's files should go, then paste the ticket and
@@ -123,15 +123,15 @@ press Ctrl-D. The ticket is read from standard input so that it doesn't
 show up in your shell history or to other users of the machine:
 
 ```bash
-rust-peerdup join ~/Sync/mydemo
+peerdup join ~/Sync/mydemo
 ```
 
 The daemon starts by itself the first time a command needs it. To have it
 start with your session, and to follow what it does:
 
 ```bash
-systemctl --user enable --now rust-peerdup
-rust-peerdup watch
+systemctl --user enable --now peerdup
+peerdup watch
 ```
 
 Edits in either folder reach the other within a second or two. B joins
@@ -141,7 +141,7 @@ others. The older spellings (`share-add`, `share-invite`, `share-join`
 and the like, `add --name NAME --path FOLDER`, `join - --path FOLDER`)
 still work.
 
-`rust-peerdup status` shows how each share is doing:
+`peerdup status` shows how each share is doing:
 
 ```
 NAME                 STATE              PEERS    CHANGED    PATH
@@ -153,17 +153,17 @@ and the key that follows isn't here yet; local changes go out when it
 is), `paused`, or `problem:` with the reason. PEERS is how many of the share's
 other members are connected to this machine now.
 
-`rust-peerdup pause mydemo` stops a share on this machine: it sends
+`peerdup pause mydemo` stops a share on this machine: it sends
 and fetches no files and serves none to the other members, and shows as
 `paused`. It stays paused when the daemon or the machine restarts, until
-`rust-peerdup resume mydemo`. Changes to who is in the share, and
+`peerdup resume mydemo`. Changes to who is in the share, and
 new keys, still reach a paused share, so a member removed elsewhere is
 removed here too. On resume, what you changed in the folder is shared
 and what the others changed is fetched; a file changed on both sides
 meanwhile ends up as the newer version plus a conflict copy, as after any
 time apart.
 
-`rust-peerdup watch` starts with the same states and then prints a line,
+`peerdup watch` starts with the same states and then prints a line,
 with the time, whenever something changes:
 
 ```
@@ -200,15 +200,15 @@ For two daemons on the **same** machine (e.g. local smoke testing), give
 each its own data dir (`tests/e2e-sync.sh` does exactly this):
 
 ```bash
-rust-peerdup --data-dir /tmp/peerdup-a serve --no-dbus &
-rust-peerdup --data-dir /tmp/peerdup-b serve --no-dbus &
+peerdup --data-dir /tmp/peerdup-a serve --no-dbus &
+peerdup --data-dir /tmp/peerdup-b serve --no-dbus &
 ```
 
 Inspect membership and revoke peers:
 
 ```bash
-rust-peerdup share-members <share-id>
-rust-peerdup share-revoke  <share-id> <peer-pubkey-hex>
+peerdup share-members <share-id>
+peerdup share-revoke  <share-id> <peer-pubkey-hex>
 ```
 
 A revocation rotates the share key and sends the new key to the remaining
@@ -222,7 +222,7 @@ it (see `SECURITY.md`).
 Any member can leave a share on its own; the only Owner can't:
 
 ```bash
-rust-peerdup leave <share-id>
+peerdup leave <share-id>
 ```
 
 The share is removed from this machine at once (the files in the share
@@ -238,10 +238,10 @@ daemon, which rotates the key once for all of them; Owners are never
 removed this way. Being offline that long counts as leaving.
 
 ```bash
-rust-peerdup add photos ~/Photos --idle-timeout 90d
-rust-peerdup share-set <share-id> --idle-timeout 30d     # or "off"; Owners only
-rust-peerdup share-members <share-id>                    # shows the timeout and LAST_SEEN
-rust-peerdup share-prune <share-id> --idle 60d           # lists, asks, removes in one batch
+peerdup add photos ~/Photos --idle-timeout 90d
+peerdup share-set <share-id> --idle-timeout 30d     # or "off"; Owners only
+peerdup share-members <share-id>                    # shows the timeout and LAST_SEEN
+peerdup share-prune <share-id> --idle 60d           # lists, asks, removes in one batch
 ```
 
 If a share stops syncing and every announce in the log is refused with
@@ -250,7 +250,7 @@ to their limit (a Writer can do that). An Owner starts them again; revoke
 that Writer first:
 
 ```bash
-rust-peerdup share-reset-clocks <share-id>               # Owners only
+peerdup share-reset-clocks <share-id>               # Owners only
 ```
 
 Every member keeps its files. Members whose files are the same carry on
@@ -275,7 +275,7 @@ busctl --user list | grep -i peerdup     # daemon registered?
 busctl --user introspect io.github.theronconrey.Peerdup1 /io/github/theronconrey/Peerdup1
 ```
 
-To write a client, `rust-peerdup dbus-interface` prints the interface
+To write a client, `peerdup dbus-interface` prints the interface
 (methods, signals and what each is for) as introspection XML; the RPM
 installs the same file as
 `/usr/share/dbus-1/interfaces/io.github.theronconrey.Peerdup1.xml`. The
@@ -283,7 +283,7 @@ interface may still change before 1.0.
 
 The name was `org.peerdup.Daemon1` until December 2026. After updating
 from a build that used it, restart the daemon (`systemctl --user restart
-rust-peerdup`; the RPM does it for you) so that it takes the new name;
+peerdup`; the RPM does it for you) so that it takes the new name;
 `install.sh` removes the old activation file.
 
 The `--data-dir` flag has dual semantics in Phase 7:
@@ -306,10 +306,10 @@ churn — the container test rig depends on this.
 ## The desktop app
 
 `peerdup-gtk` ("Peerdup" in the applications list) is a GTK 4 and
-libadwaita window for the daemon, in the RPM's `rust-peerdup-gtk`
+libadwaita window for the daemon, in the RPM's `peerdup-gtk`
 subpackage; the daemon installs without it and without GTK. It is early:
 this version only says whether the daemon is running and how many shares
-it has. Shares are still managed with the `rust-peerdup` command; what
+it has. Shares are still managed with the `peerdup` command; what
 comes next is ROADMAP.md, "U6. The UI".
 
 From source it is behind a cargo feature, since it needs GTK's and
@@ -360,9 +360,9 @@ src/
 ├── data_dir.rs       Path resolution
 └── lock.rs           Daemon exclusive-lock file
 
-systemd/rust-peerdup.service       systemd user unit installed by install.sh
+systemd/peerdup.service       systemd user unit installed by install.sh
 dbus-1/io.github.theronconrey.Peerdup1.service D-Bus session activation file
-rust-peerdup.spec                  RPM spec (vendored crates; see CONTRIBUTING.md)
+peerdup.spec                  RPM spec (vendored crates; see CONTRIBUTING.md)
 packaging/vendor.sh                makes the RPM's source and vendor tarballs
 .packit.yaml                       Copr builds for PRs, main and releases
 install.sh                          build + install (binary + unit + activation)
@@ -378,12 +378,12 @@ build: `cargo build --features idle-test-hooks`; with
 feature is never in the RPM, and CI checks the RPM's binary refuses it):
 
 ```bash
-tests/e2e-sync.sh      target/debug/rust-peerdup   # two peers, one network
-tests/e2e-revoke.sh    target/debug/rust-peerdup   # owner, writers, reader; revoke; old keys
-tests/e2e-isolation.sh target/debug/rust-peerdup   # two shares; live revoke over D-Bus (needs dbus-daemon)
-tests/e2e-leave.sh     target/debug/rust-peerdup   # a member leaves; the owner rotates the key
+tests/e2e-sync.sh      target/debug/peerdup   # two peers, one network
+tests/e2e-revoke.sh    target/debug/peerdup   # owner, writers, reader; revoke; old keys
+tests/e2e-isolation.sh target/debug/peerdup   # two shares; live revoke over D-Bus (needs dbus-daemon)
+tests/e2e-leave.sh     target/debug/peerdup   # a member leaves; the owner rotates the key
 tests/e2e-idle.sh      /path/to/test-build         # idle member removed (needs --features idle-test-hooks)
-tests/e2e-xnet.sh      target/debug/rust-peerdup   # two isolated networks (docker)
+tests/e2e-xnet.sh      target/debug/peerdup   # two isolated networks (docker)
 tests/ui-start.sh      target/debug/peerdup-gtk    # the app starts with no screen and quits (needs weston)
 ```
 

@@ -9,13 +9,13 @@
 # ticket that carries A's address (ticket v3), then the script checks that
 # A's files reach B and an edit on B reaches A.
 #
-# Usage: tests/e2e-xnet.sh path/to/rust-peerdup   (a binary built on Fedora)
+# Usage: tests/e2e-xnet.sh path/to/peerdup   (a binary built on Fedora)
 # Needs: docker, and internet access for the relays. Extra arguments for
 # `serve` (e.g. --relay-url URL) can be passed in PEERDUP_SERVE_ARGS.
 
 set -euo pipefail
 
-BIN="$(realpath "${1:?usage: e2e-xnet.sh path/to/rust-peerdup}")"
+BIN="$(realpath "${1:?usage: e2e-xnet.sh path/to/peerdup}")"
 IMAGE="${PEERDUP_XNET_IMAGE:-registry.fedoraproject.org/fedora:latest}"
 TIMEOUT="${PEERDUP_E2E_TIMEOUT:-240}"
 RUN="xnet-$$"
@@ -40,16 +40,16 @@ trap cleanup EXIT INT TERM
 
 # inside <peer> <command...>: run a shell command in that peer's container.
 inside() { local p="$1"; shift; docker exec "$RUN-$p" sh -c "$*"; }
-pd() { local p="$1"; shift; inside "$p" "rust-peerdup --data-dir /data $*"; }
+pd() { local p="$1"; shift; inside "$p" "peerdup --data-dir /data $*"; }
 
 start_daemon() {
     docker exec -d "$RUN-$1" sh -c \
-        "RUST_LOG=rust_peerdup=info,iroh=warn exec rust-peerdup --data-dir /data serve --no-dbus $SERVE_ARGS >>/tmp/serve.log 2>&1"
+        "RUST_LOG=peerdup=info,iroh=warn exec peerdup --data-dir /data serve --no-dbus $SERVE_ARGS >>/tmp/serve.log 2>&1"
 }
 # Match the process name exactly (-x), not the command line: the shell
 # running pkill has the same words in its own command line.
 stop_daemon() {
-    inside "$1" "pkill -TERM -x rust-peerdup; for i in \$(seq 50); do pgrep -x rust-peerdup >/dev/null || exit 0; sleep 0.2; done; exit 1"
+    inside "$1" "pkill -TERM -x peerdup; for i in \$(seq 50); do pgrep -x peerdup >/dev/null || exit 0; sleep 0.2; done; exit 1"
 }
 
 wait_for() {
@@ -70,7 +70,7 @@ docker network create "$RUN-net-a" >/dev/null
 docker network create "$RUN-net-b" >/dev/null
 for p in a b; do
     docker run -d --name "$RUN-$p" --network "$RUN-net-$p" \
-        -v "$BIN:/usr/local/bin/rust-peerdup:ro" "$IMAGE" sleep infinity >/dev/null
+        -v "$BIN:/usr/local/bin/peerdup:ro" "$IMAGE" sleep infinity >/dev/null
     inside "$p" "command -v pkill >/dev/null || dnf -y -q install procps-ng >/dev/null"
     inside "$p" "mkdir -p /share"
 done
@@ -87,7 +87,7 @@ stop_daemon a || fail "A did not stop"
 info "A invites B; the ticket carries A's address"
 pub_b="$(pd b whoami)"
 pd a "share-invite $share_id $pub_b --auth-role writer 2>/dev/null" \
-    | docker exec -i "$RUN-b" rust-peerdup --data-dir /data share-join - --path /share >/dev/null
+    | docker exec -i "$RUN-b" peerdup --data-dir /data share-join - --path /share >/dev/null
 inside b "test -s /data/shares/$share_id/bootstrap.json" || fail "B has no bootstrap address"
 ok "B joined $share_id with A as its bootstrap"
 

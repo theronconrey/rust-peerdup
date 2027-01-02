@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 #
-# rust-peerdup uninstaller
+# peerdup uninstaller
 #
 # Stops the systemd user service if running, removes the binary at
-# ~/.local/bin/rust-peerdup, and removes the unit at
-# ~/.config/systemd/user/rust-peerdup.service.
+# ~/.local/bin/peerdup, and removes the unit at
+# ~/.config/systemd/user/peerdup.service.
 #
-# Does NOT delete your data directory (~/.local/share/rust-peerdup) or
+# Does NOT delete your data directory (~/.local/share/peerdup) or
 # any share roots — this is intentional, removing the tool shouldn't
 # lose user content.
 
@@ -16,8 +16,8 @@ set -euo pipefail
 BIN_DIR="$HOME/.local/bin"
 UNIT_DIR="$HOME/.config/systemd/user"
 DBUS_DIR="$HOME/.local/share/dbus-1/services"
-BIN_NAME="rust-peerdup"
-UNIT_NAME="rust-peerdup.service"
+BIN_NAME="peerdup"
+UNIT_NAME="peerdup.service"
 DBUS_SERVICE_NAME="io.github.theronconrey.Peerdup1.service"
 OLD_DBUS_SERVICE_NAME="org.peerdup.Daemon1.service"
 
@@ -57,10 +57,10 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload || true
 fi
 
-DATA_DIR="$HOME/.local/share/rust-peerdup"
+DATA_DIR="$HOME/.local/share/peerdup"
 if [ -d "$DATA_DIR" ]; then
     warn "Data directory left in place: $DATA_DIR"
     warn "Delete manually with 'rm -rf $DATA_DIR' if you want a clean wipe."
 fi
 
-ok "rust-peerdup uninstalled."
+ok "peerdup uninstalled."

@@ -20,12 +20,12 @@
 # interval. That only works in a build with `--features idle-test-hooks`;
 # the shipped binary (the RPM) ignores the variable and refuses `45s`.
 #
-# Usage: tests/e2e-idle.sh [path/to/rust-peerdup]   (default: target/debug)
+# Usage: tests/e2e-idle.sh [path/to/peerdup]   (default: target/debug)
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${1:-$REPO_ROOT/target/debug/rust-peerdup}"
+BIN="${1:-$REPO_ROOT/target/debug/peerdup}"
 [ -x "$BIN" ] || { echo "no binary at $BIN" >&2; exit 1; }
 
 SCRATCH="$(mktemp -d /tmp/peerdup-e2e-idle.XXXXXX)"
@@ -95,7 +95,7 @@ timeout_is() { pd "$1" share-members "$share" | grep "^Idle timeout: $2 " >/dev/
 b_has_epoch() { plain_log b | grep "installed rotated key" | grep -q "epoch=$1"; }
 a_applied_epoch() { plain_log a | grep "applied remote version" | grep -q "epoch=$1"; }
 
-export RUST_LOG="${RUST_LOG:-rust_peerdup=info}"
+export RUST_LOG="${RUST_LOG:-peerdup=info}"
 export PEERDUP_TEST_IDLE_UNIT=seconds
 
 info "A creates a share with an idle timeout of 45s (test timing)"

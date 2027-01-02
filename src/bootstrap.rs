@@ -93,8 +93,7 @@ mod tests {
 
     #[test]
     fn addresses_round_trip_through_their_files() {
-        let dir =
-            std::env::temp_dir().join(format!("rust-peerdup-bootstrap-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peerdup-bootstrap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(crate::data_dir::shares_dir(&dir).join("abc")).unwrap();
         let key = p2panda_core::SigningKey::generate();

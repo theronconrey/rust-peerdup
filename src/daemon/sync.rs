@@ -1153,7 +1153,7 @@ impl ShareLoop {
                 Some(theirs) if !self.told_other_wire => {
                     self.told_other_wire = true;
                     tracing::warn!(share_id = %self.ctx.config.id, theirs, ours = wire::WIRE_VERSION,
-                        "a member runs a rust-peerdup with another gossip wire format and can't sync \
+                        "a member runs a peerdup with another gossip wire format and can't sync \
                          with this node; every member must run the same version");
                 }
                 _ => {
@@ -1172,7 +1172,7 @@ impl ShareLoop {
                 self.told_lobby = true;
                 tracing::warn!(share_id = %self.ctx.config.id, kind = topics::kind(&msg),
                     "ignored a message on the share's lobby topic, which carries only key \
-                     rotations and auth ops (a member on another rust-peerdup version?)");
+                     rotations and auth ops (a member on another peerdup version?)");
             }
             return false;
         }

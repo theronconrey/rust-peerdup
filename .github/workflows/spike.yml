@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install build dependencies
-        run: dnf -y builddep rust-peerdup.spec
+        run: dnf -y builddep peerdup.spec
 
       - uses: actions/cache@v6
         with:
@@ -67,26 +67,26 @@ jobs:
       - name: Two daemons sync a share (e2e)
         run: |
           cargo build --locked
-          tests/e2e-sync.sh target/debug/rust-peerdup
-          tests/e2e-revoke.sh target/debug/rust-peerdup
-          tests/e2e-isolation.sh target/debug/rust-peerdup
-          tests/e2e-leave.sh target/debug/rust-peerdup
+          tests/e2e-sync.sh target/debug/peerdup
+          tests/e2e-revoke.sh target/debug/peerdup
+          tests/e2e-isolation.sh target/debug/peerdup
+          tests/e2e-leave.sh target/debug/peerdup
           # The idle timeout on test timing needs the test-only feature,
           # which the RPM never has. The artifact below stays the plain build.
           cargo build --locked --features idle-test-hooks
-          cp target/debug/rust-peerdup /tmp/rust-peerdup-idle-hooks
-          tests/e2e-idle.sh /tmp/rust-peerdup-idle-hooks
+          cp target/debug/peerdup /tmp/peerdup-idle-hooks
+          tests/e2e-idle.sh /tmp/peerdup-idle-hooks
           # Epoch topics: B's log must show what it receives, which needs
           # the test-only hook (never in the RPM).
           cargo build --locked --features topic-test-hooks
-          cp target/debug/rust-peerdup /tmp/rust-peerdup-topic-hooks
+          cp target/debug/peerdup /tmp/peerdup-topic-hooks
           cargo build --locked
-          tests/e2e-topics.sh /tmp/rust-peerdup-topic-hooks
+          tests/e2e-topics.sh /tmp/peerdup-topic-hooks
 
       - uses: actions/upload-artifact@v7
         with:
-          name: rust-peerdup-fedora
-          path: target/debug/rust-peerdup
+          name: peerdup-fedora
+          path: target/debug/peerdup
           retention-days: 3
 
   # Two containers on two isolated Docker networks: they can only meet
@@ -98,9 +98,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          name: rust-peerdup-fedora
+          name: peerdup-fedora
           path: bin
       - name: Two networks, one share (e2e)
         run: |
-          chmod +x bin/rust-peerdup
-          tests/e2e-xnet.sh bin/rust-peerdup
+          chmod +x bin/peerdup
+          tests/e2e-xnet.sh bin/peerdup

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 #
 # Checks every push and pull request inside Fedora: the code checks, then an
-# RPM build from rust-peerdup.spec with vendored crates, rpmlint, and an
+# RPM build from peerdup.spec with vendored crates, rpmlint, and an
 # install of the built package.
 
 name: Fedora
@@ -36,7 +36,7 @@ jobs:
       # The spec's BuildRequires (OpenSSL headers, the C toolchain the
       # crypto crates need) are what cargo needs too.
       - name: Install build dependencies
-        run: dnf -y builddep rust-peerdup.spec
+        run: dnf -y builddep peerdup.spec
 
       # CLAUDE.md and INTEGRATION_NOTES.md name nothing that is gone from
       # the tree (CONTRIBUTING.md, section 7).
@@ -57,12 +57,12 @@ jobs:
           # A test build for tests/e2e-idle.sh (test timing, below); the
           # RPM is built without this feature.
           cargo build --locked --features idle-test-hooks
-          cp target/debug/rust-peerdup /tmp/rust-peerdup-idle-hooks
+          cp target/debug/peerdup /tmp/peerdup-idle-hooks
           # The same for tests/e2e-topics.sh, whose hook logs every gossip
           # message a share receives.
           cargo clippy --locked --all-targets --features topic-test-hooks -- -D warnings
           cargo build --locked --features topic-test-hooks
-          cp target/debug/rust-peerdup /tmp/rust-peerdup-topic-hooks
+          cp target/debug/peerdup /tmp/peerdup-topic-hooks
           # The desktop app (the gtk feature): the same checks, and it
           # starts with no screen. Nobody sees its window here.
           cargo clippy --locked --all-targets --features gtk -- -D warnings
@@ -72,7 +72,7 @@ jobs:
 
       - name: Spec and Cargo.toml agree on the version
         run: |
-          spec=$(rpmspec -q --srpm --qf '%{version}' rust-peerdup.spec)
+          spec=$(rpmspec -q --srpm --qf '%{version}' peerdup.spec)
           cargo=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
           echo "spec $spec, Cargo.toml $cargo"
           test "$spec" = "$cargo"
@@ -85,7 +85,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           rpmdev-setuptree
           packaging/vendor.sh "$HOME/rpmbuild/SOURCES"
-          rpmbuild -ba rust-peerdup.spec 2>&1 | tee build.log
+          rpmbuild -ba peerdup.spec 2>&1 | tee build.log
 
       # The License: tag must list the vendored crates' licenses. Print what
       # %cargo_license_summary found, so a Cargo.lock change that adds a
@@ -93,88 +93,88 @@ jobs:
       - name: Licenses of the vendored crates
         run: |
           sed -n '/^# /p' build.log | sort -u
-          rpm -qp --qf 'License: %{LICENSE}\n' "$HOME"/rpmbuild/SRPMS/rust-peerdup-*.src.rpm
+          rpm -qp --qf 'License: %{LICENSE}\n' "$HOME"/rpmbuild/SRPMS/peerdup-*.src.rpm
 
       - name: rpmlint
         run: |
-          rpmlint -r rust-peerdup.rpmlintrc rust-peerdup.spec \
-            "$HOME"/rpmbuild/SRPMS/rust-peerdup-*.src.rpm \
-            "$HOME"/rpmbuild/RPMS/*/rust-peerdup-*.rpm
+          rpmlint -r peerdup.rpmlintrc peerdup.spec \
+            "$HOME"/rpmbuild/SRPMS/peerdup-*.src.rpm \
+            "$HOME"/rpmbuild/RPMS/*/peerdup-*.rpm
 
       - name: Install and smoke-test the package
         run: |
-          dnf -y install "$HOME"/rpmbuild/RPMS/*/rust-peerdup-[0-9]*.rpm
+          dnf -y install "$HOME"/rpmbuild/RPMS/*/peerdup-[0-9]*.rpm
           # The daemon's package doesn't bring GTK with it: that is what
           # the gtk subpackage is for.
-          if rpm -qR rust-peerdup | grep -Ei 'gtk|adwaita'; then
+          if rpm -qR peerdup | grep -Ei 'gtk|adwaita'; then
             echo "the daemon's package requires GTK"; exit 1
           fi
-          if ldd /usr/bin/rust-peerdup | grep -Ei 'gtk|adwaita'; then
+          if ldd /usr/bin/peerdup | grep -Ei 'gtk|adwaita'; then
             echo "the daemon is linked with GTK"; exit 1
           fi
           # The desktop app: installed, it starts with no screen and quits.
-          dnf -y install "$HOME"/rpmbuild/RPMS/*/rust-peerdup-gtk-[0-9]*.rpm
+          dnf -y install "$HOME"/rpmbuild/RPMS/*/peerdup-gtk-[0-9]*.rpm
           tests/ui-start.sh /usr/bin/peerdup-gtk
           desktop-file-validate /usr/share/applications/io.github.theronconrey.Peerdup.desktop
           # Two installed daemons sync a share over iroh-blobs.
-          tests/e2e-sync.sh /usr/bin/rust-peerdup
-          tests/e2e-revoke.sh /usr/bin/rust-peerdup
+          tests/e2e-sync.sh /usr/bin/peerdup
+          tests/e2e-revoke.sh /usr/bin/peerdup
           # Per-share isolation and live revocation (A on a private bus).
-          tests/e2e-isolation.sh /usr/bin/rust-peerdup
+          tests/e2e-isolation.sh /usr/bin/peerdup
           # A member leaves on its own; the Owner rotates the key.
-          tests/e2e-leave.sh /usr/bin/rust-peerdup
+          tests/e2e-leave.sh /usr/bin/peerdup
           # Idle members are removed by the Owner. Needs the test build:
           # the installed binary has no test timing (checked below).
-          tests/e2e-idle.sh /tmp/rust-peerdup-idle-hooks
+          tests/e2e-idle.sh /tmp/peerdup-idle-hooks
           # A revoked node that stays connected through another share hears
           # nothing of the share's content (epoch topics). Test build too.
-          tests/e2e-topics.sh /tmp/rust-peerdup-topic-hooks
+          tests/e2e-topics.sh /tmp/peerdup-topic-hooks
           # Linked against Fedora's SQLite, not a bundled copy.
-          ldd /usr/bin/rust-peerdup | grep -q libsqlite3
+          ldd /usr/bin/peerdup | grep -q libsqlite3
           cd /
-          rust-peerdup --version
-          rust-peerdup --help
-          rpm -ql rust-peerdup | grep -q "/man1/rust-peerdup.1"
-          rpm -q --qf '%{LICENSE}\n' rust-peerdup
-          rpm -q --provides rust-peerdup | grep -c 'bundled(crate('
+          peerdup --version
+          peerdup --help
+          rpm -ql peerdup | grep -q "/man1/peerdup.1"
+          rpm -q --qf '%{LICENSE}\n' peerdup
+          rpm -q --provides peerdup | grep -c 'bundled(crate('
           # Works with no daemon and no session bus: direct on-disk mode.
-          rust-peerdup --data-dir /tmp/peer whoami
+          peerdup --data-dir /tmp/peer whoami
           mkdir -p /tmp/share
-          rust-peerdup --data-dir /tmp/peer share-add --name ci --path /tmp/share --role sync
+          peerdup --data-dir /tmp/peer share-add --name ci --path /tmp/share --role sync
           # A name this machine already uses is refused for a new share.
-          if rust-peerdup --data-dir /tmp/peer share-add --name ci --path /tmp/share2 --role sync; then
+          if peerdup --data-dir /tmp/peer share-add --name ci --path /tmp/share2 --role sync; then
             echo "a second share named ci was accepted"; exit 1
           fi
           # --topic is still accepted for --name.
-          rust-peerdup --data-dir /tmp/peer share-add --topic ci2 --path /tmp/share2 --role sync
-          test "$(rust-peerdup --data-dir /tmp/peer share-list | grep -c '^ci')" = 2
+          peerdup --data-dir /tmp/peer share-add --topic ci2 --path /tmp/share2 --role sync
+          test "$(peerdup --data-dir /tmp/peer share-list | grep -c '^ci')" = 2
           # A share is named by its name.
-          rust-peerdup --data-dir /tmp/peer share-members ci2
+          peerdup --data-dir /tmp/peer share-members ci2
           test "$(stat -c %a /tmp/peer/shares/*/share.json | sort -u)" = 600
-          rust-peerdup --data-dir /tmp/peer share-list
+          peerdup --data-dir /tmp/peer share-list
           # The test-only idle timing isn't in the shipped binary.
           mkdir -p /tmp/idle-share
-          if PEERDUP_TEST_IDLE_UNIT=seconds rust-peerdup --data-dir /tmp/idle share-add \
+          if PEERDUP_TEST_IDLE_UNIT=seconds peerdup --data-dir /tmp/idle share-add \
               --name idle --path /tmp/idle-share --role sync --idle-timeout 45s; then
             echo "the RPM accepts test-only idle units"; exit 1
           fi
-          rust-peerdup --data-dir /tmp/idle share-add --name idle --path /tmp/idle-share \
+          peerdup --data-dir /tmp/idle share-add --name idle --path /tmp/idle-share \
             --role sync --idle-timeout 30d | grep -q "Idle timeout: 30d"
           # The unencrypted roles are refused.
-          if rust-peerdup --data-dir /tmp/peer share-add --name seed --path /tmp/share --role seed; then
+          if peerdup --data-dir /tmp/peer share-add --name seed --path /tmp/share --role seed; then
             echo "seed role was accepted"; exit 1
           fi
           # --man=no: the container installs without documentation.
-          systemd-analyze verify --man=no /usr/lib/systemd/user/rust-peerdup.service
+          systemd-analyze verify --man=no /usr/lib/systemd/user/peerdup.service
           systemd-analyze security --offline=true --no-pager \
-            /usr/lib/systemd/user/rust-peerdup.service || true
+            /usr/lib/systemd/user/peerdup.service || true
 
       - name: Keep the installed binary for the cross-network test
         if: matrix.image == 'fedora:latest'
         uses: actions/upload-artifact@v7
         with:
-          name: rust-peerdup-rpm-binary
-          path: /usr/bin/rust-peerdup
+          name: peerdup-rpm-binary
+          path: /usr/bin/peerdup
           retention-days: 3
 
   # The binary from the RPM, in two Fedora containers on two isolated
@@ -187,9 +187,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          name: rust-peerdup-rpm-binary
+          name: peerdup-rpm-binary
           path: bin
       - name: Two networks, one share (e2e)
         run: |
-          chmod +x bin/rust-peerdup
-          tests/e2e-xnet.sh bin/rust-peerdup
+          chmod +x bin/peerdup
+          tests/e2e-xnet.sh bin/peerdup

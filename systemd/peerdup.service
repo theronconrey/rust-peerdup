@@ -3,15 +3,15 @@
 # The per-user daemon. Shipped in /usr/lib/systemd/user by the RPM; install.sh
 # rewrites ExecStart for a ~/.local/bin install. The session bus starts it on
 # the first CLI call (io.github.theronconrey.Peerdup1.service), or enable it at login with
-#   systemctl --user enable --now rust-peerdup
+#   systemctl --user enable --now peerdup
 
 #
 # No inbound port is needed: iroh connects out, hole-punches, and falls back
 # to a relay. Several users on one machine don't collide.
 
 [Unit]
-Description=rust-peerdup encrypted folder sync daemon
-Documentation=man:rust-peerdup(1) https://github.com/theronconrey/rust-peerdup
+Description=peerdup encrypted folder sync daemon
+Documentation=man:peerdup(1) https://github.com/theronconrey/rust-peerdup
 # No network-online.target: a user unit can't order against system units.
 # The daemon copes with the network coming and going on its own.
 
@@ -21,10 +21,10 @@ Documentation=man:rust-peerdup(1) https://github.com/theronconrey/rust-peerdup
 # without IPC.
 Type=dbus
 BusName=io.github.theronconrey.Peerdup1
-ExecStart=/usr/bin/rust-peerdup serve
+ExecStart=/usr/bin/peerdup serve
 Restart=on-failure
 RestartSec=5
-Environment=RUST_LOG=rust_peerdup=info
+Environment=RUST_LOG=peerdup=info
 
 # Sandboxing. A user unit can only use the options that need no privileges
 # (seccomp and friends): the mount-namespace ones (ProtectSystem=,
