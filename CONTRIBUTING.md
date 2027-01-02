@@ -3,8 +3,8 @@
 **Rule: everything in this repository follows Fedora best practices.** That
 covers code, packaging, systemd units, D-Bus files and docs. Fedora is the
 first platform rust-peerdup ships on, as an RPM in the
-[theronconrey/peerdup](https://copr.fedorainfracloud.org/coprs/theronconrey/peerdup/)
-Copr project, next to tamarack. Windows and macOS builds come later
+[theron/peerdup](https://copr.fedorainfracloud.org/coprs/theron/peerdup/)
+Copr project. Windows and macOS builds come later
 (ROADMAP.md, phase 9) and must not make the Linux side less Fedora-native.
 
 If a change can't follow these rules, the pull request must say why and what

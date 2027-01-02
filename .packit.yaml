@@ -2,7 +2,7 @@
 #
 # Packit builds the RPM in Copr: every pull request (in Packit's own Copr
 # namespace, for testing), and every GitHub release into the
-# theronconrey/peerdup Copr project that users install from. Active once the
+# theron/peerdup Copr project that users install from. Active once the
 # Packit GitHub app is installed on the repository, and the peerdup Copr
 # project lists github.com/theronconrey/rust-peerdup under
 # Settings > Integrations > "Packit allowed forge projects".
@@ -47,10 +47,11 @@ jobs:
     targets:
       - fedora-all
 
-  # Releases go to the Copr project users install from, next to tamarack.
+  # Releases go to the Copr project users install from (theron is the
+  # owner's Fedora account name).
   - job: copr_build
     trigger: release
-    owner: theronconrey
+    owner: theron
     project: peerdup
     targets:
       - fedora-all

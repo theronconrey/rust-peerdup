@@ -43,7 +43,7 @@ body:
     attributes:
       label: How is it installed?
       options:
-        - RPM from the theronconrey/peerdup Copr project
+        - RPM from the theron/peerdup Copr project
         - Copr test build from a pull request
         - install.sh (source build)
         - Other

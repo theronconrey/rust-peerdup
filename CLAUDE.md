@@ -10,7 +10,7 @@ as written in [`CONTRIBUTING.md`](CONTRIBUTING.md). Read it before making
 changes, and treat its rules as requirements, not suggestions. In short:
 
 - The RPM (`rust-peerdup.spec`) is how this ships, to the
-  `theronconrey/peerdup` Copr project. A change that breaks the RPM build,
+  `theron/peerdup` Copr project. A change that breaks the RPM build,
   rpmlint or the smoke test in `.github/workflows/fedora.yml` is not done.
 - Crates are vendored as a documented exception (CONTRIBUTING.md, section
   3). A `Cargo.lock` change that brings in a new license means updating
@@ -46,16 +46,18 @@ Decided Dec 8, 2026 (ROADMAP.md, "Scope"; `SECURITY.md`, "Who is
 trusted"). A share's members are trusted until they are revoked or leave;
 outsiders, relays and former members never are. Don't add protocol to
 defend a share against a member who is still in it, and don't remove the
-defenses that exist without the owner deciding it. What comes first now is
-what a user sees: shares by name, `status`, `watch`, a short quick start.
-The plan is ROADMAP.md, "Current work: what a user sees": six stages
-(U1 to U6), one at a time, each with the owner's decisions listed first
-and the same gates. Read the stage you are on and its gates before
-starting; don't start the next stage until the one before is merged.
-U1 to U5 are merged. U6, the UI, goes in five pieces (U6.1 to U6.5)
-under the same rule, with one more gate: the owner runs and looks at a
-piece that changes what is seen before it is merged. You can't see a
-window; don't call one right.
+defenses that exist without the owner deciding it.
+
+What comes first now is the first release, 0.1.0 (decided Jan 1, 2027):
+ROADMAP.md, "Current work: 0.1.0", in stages R1 to R6, one at a time,
+each with the owner's decisions listed first and the gates of "How each
+stage goes". Read the stage you are on before starting; don't start the
+next one until the one before is merged. The user-facing stages U1 to U5
+and U6.1 to U6.2 are merged; the rest of U6, the desktop app, is parked
+until after 0.1.0 (U6.3 waits in its pull request). When U6 resumes it
+keeps its extra gate: the owner runs and looks at a piece that changes
+what is seen before it is merged. You can't see a window; don't call one
+right.
 
 ## Where to read first
 
